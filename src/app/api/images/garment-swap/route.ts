@@ -535,6 +535,52 @@ function personPositionName(sp: PersonBox, all: PersonBox[]): string | null {
 }
 
 /**
+ * قصاصة بصرية للشخص المستهدف (بلاغ المالك 2026-11-28 — «الملابس لم تبدل
+ * للأشخاص المحددين جميعًا… والنتيجة على الشخص الخطأ»): العدّ الترتيبي
+ * («الخامس من اليسار») يخدع نموذج الصور والفاحص البصري في تجمّع مزدحم.
+ * تُقص صورة كتف-لكاحل للشخص من الصورة الأصلية (بالصندوق المرصود مع
+ * توسّع للرأس والقدمين) وتُرسَل صورة مرجعية إضافية — النموذج والفحص
+ * يطابقان الشخص بالوجه لا بالعدّ.
+ */
+async function cropTargetPerson(
+  sourceDataUrl: string,
+  sp: PersonBox
+): Promise<{ crop: string; rect: { left: number; top: number; width: number; height: number } } | null> {
+  try {
+    const b = sp.bbox; // normalized 0..1 [x1, y1, x2, y2]
+    const raw = Buffer.from(sourceDataUrl.slice(sourceDataUrl.indexOf(",") + 1), "base64");
+    const img = sharp(raw);
+    const meta = await img.metadata();
+    const W = meta.width ?? 0;
+    const H = meta.height ?? 0;
+    if (!W || !H) return null;
+    const bw = Math.max(0.01, b[2] - b[0]);
+    const bh = Math.max(0.01, b[3] - b[1]);
+    // توسّع: رأس +55% من ارتفاع الصندوق، جانبان ±30%، أسفل +25% (كتف-لكاحل)
+    const x1 = Math.max(0, b[0] - bw * 0.3);
+    const y1 = Math.max(0, b[1] - bh * 0.55);
+    const x2 = Math.min(1, b[2] + bw * 0.3);
+    const y2 = Math.min(1, b[3] + bh * 0.25);
+    const left = Math.round(x1 * W);
+    const top = Math.round(y1 * H);
+    const width = Math.min(W - left, Math.max(48, Math.round((x2 - x1) * W)));
+    const height = Math.min(H - top, Math.max(48, Math.round((y2 - y1) * H)));
+    if (width < 48 || height < 48) return null;
+    const buf = await img
+      .extract({ left, top, width, height })
+      .resize(512, Math.round((height / width) * 512), { fit: "fill" })
+      .png()
+      .toBuffer();
+    return {
+      crop: `data:image/png;base64,${buf.toString("base64")}`,
+      rect: { left, top, width, height },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * TARGET clause for multi-person photos: identifies WHICH person gets the
  * new outfit by ordinal horizontal position, freezes everyone else.
  */
@@ -543,7 +589,7 @@ function buildTargetClause(sp: PersonBox, all: PersonBox[]): string {
   if (!who) return "";
   return `
 
-TARGET PERSON: Multiple people appear in this photo. Replace the outfit of ONLY the ${who} with the new garment.
+TARGET PERSON: Multiple people appear in this photo. Replace the outfit of ONLY the ${who} — they are ALSO shown in a separate close-up crop image for unambiguous identification (match by FACE, not by counting). The new garment goes ONLY on this person.
 ALL other people must remain EXACTLY unchanged — same clothing, same faces, same poses, same everything.`;
 }
 
@@ -617,8 +663,8 @@ const VERIFY_OK: SwapVerification = {
   otherPersonsChanged: false, targetNotSwapped: false, collarShadow: false,
 };
 
-/** هدف تحقق واحد: شخص موضعي + وصف قطعته الجديدة. */
-type VerifyTarget = { who: string | null; garment: string };
+/** هدف تحقق واحد: شخص موضعي + وصف قطعته الجديدة + قصاصة بصرية اختيارية. */
+type VerifyTarget = { who: string | null; garment: string; crop?: string };
 
 async function verifySwapResult(
   zai: any,
@@ -629,14 +675,23 @@ async function verifySwapResult(
 ): Promise<SwapVerification> {
   try {
     zai = await ensureZaiClient(); // always call through the (self-healing) shared client
-    const multi = targets.some((t) => t.who);
+    const multi = targets.some((t) => t.who || t.crop);
+    const crops = targets.map((t) => t.crop || "");
+    const cropCount = crops.filter(Boolean).length;
+    // تحديد الهدف بالقصاصة البصرية (بلاغ المالك 2026-11-28 «التبديل على
+    // الشخص الخطأ»): القصاصة تُطابق الشخص بالوجه لا بعدّ الأشخاص —
+    // العدّ الترتيبي في تجمّع مزدحم يخدع النموذج والفاحص البصري معًا.
+    const cropLegend = cropCount
+      ? crops.map((c, i) => (c ? `- Image ${3 + i}: close-up crop of TARGET PERSON ${i + 1} (cut from Image 1 — same face).` : "")).filter(Boolean).join("\n") + "\n"
+      : "";
     const targetLines = targets
-      .map((t, i) => `${i + 1}. ${t.who ? `The ${t.who}` : "The person"} must now be wearing: ${(t.garment || "the new garment").slice(0, 180)}`)
+      .map((t, i) => `${i + 1}. TARGET PERSON ${i + 1}${t.crop ? " (the person in the close-up crop image)" : t.who ? ` — the ${t.who}` : ""} must now be wearing: ${(t.garment || "the new garment").slice(0, 180)}`)
       .join("\n");
     const targetChecks = multi
       ? `TARGET CHECKS (multi-person photo — ${peopleCount} persons total):
-${targetLines}
-- SWAP CHECK: For EACH numbered person above — is that EXACT person (same position in the scene as Image 1) now wearing the described new garment? If ANY numbered person still wears their ORIGINAL outfit from Image 1, mark targetNotSwapped=true and name them in reason.
+${cropLegend}${targetLines}
+- TARGET IDENTITY: each TARGET PERSON is identified by their FACE in their close-up crop image — match the face, NOT by counting people or position order.
+- SWAP CHECK: For EACH numbered target person above — is that EXACT person (same face as their crop) now wearing the described new garment in Image 2? If ANY target person still wears their ORIGINAL outfit from Image 1, mark targetNotSwapped=true and name them in reason.
 - WRONG-PERSON CHECK: Did any new garment land on a DIFFERENT person than designated? If yes — fully or partially — mark wrongPerson=true.
 - OTHER-PERSONS CHECK: Every person NOT listed above must keep their EXACT original clothing, colors and style from Image 1. ALSO: a listed person must NOT be reverted to their original outfit once swapped. If ANY other person's outfit changed or a previously swapped person was reverted — mark otherPersonsChanged=true.`
       : `TARGET CHECKS:
@@ -649,11 +704,11 @@ ${targetLines}
           content: [
             {
               type: "text",
-              text: `I'm testing a virtual try-on AI. Compare these two images:
+              text: `I'm testing a virtual try-on AI. Compare these images:
 
 - Image 1: ORIGINAL source photo (before ALL edits)
 - Image 2: CURRENT RESULT (after the try-on edits)
-${targetChecks}
+${cropLegend}
 Evaluate:
 1. FACE CHECK: Do ALL persons in Image 2 have the EXACT same faces, facial features, skin tone as in Image 1 — same real people? If any face looks like a DIFFERENT person, pasted, or noticeably altered, mark identityPreserved=false.
 2. PEOPLE COUNT: Image 2 must contain the SAME persons as Image 1 — no one added, removed, merged or replaced.${peopleCount > 1 ? ` Expected: exactly ${peopleCount} persons.` : ""}
@@ -676,6 +731,7 @@ Output JSON only:
             },
             { type: "image_url", image_url: { url: originalDataUrl } },
             { type: "image_url", image_url: { url: resultDataUrl } },
+            ...crops.filter(Boolean).map((c) => ({ type: "image_url", image_url: { url: c } })),
           ],
         },
       ],
@@ -1147,7 +1203,8 @@ async function runSwapPipeline(
   // لم تبدل للأشخاص المحددين جميعًا بل شخص ثم شخصين»): كل تمريرة تضيف
   // جملة KEEP PREVIOUS SWAPS تُلزم النموذج بعدم إرجاع المبدّلين سابقًا،
   // والفحص التراكمي يقارن بالصورة الأصلية بقائمة كل المبدّلين حتى الآن.
-  const swappedSoFar: Array<{ who: string; garment: string }> = [];
+  // crop = القصاصة البصرية للشخص (مطابقة بالوجه لا بالعدّ).
+  const swappedSoFar: Array<{ who: string; garment: string; crop?: string }> = [];
 
   let mappingNo = 0;
   for (const mp of mappings) {
@@ -1158,6 +1215,14 @@ async function runSwapPipeline(
     if (!refInfo.garmentUrl) continue;
 
     const targetClause = multiPerson ? buildTargetClause(sp, srcPersons) : "";
+    // قصاصة الهدف البصرية (كتف-لكاحل من الصورة الأصلية) — تُرسل صورة
+    // مرجعية إضافية فيطابق النموذج والفاحص الشخصَ بالوجه لا بالعدّ
+    // (علاج «النتيجة على الشخص الخطأ» في التجمّعات المزدحمة).
+    const targetCropInfo = multiPerson ? await cropTargetPerson(sendImg.dataUrl, sp) : null;
+    const targetCrop = targetCropInfo?.crop ?? null;
+    const cropClause = targetCrop
+      ? `\n\nVISUAL TARGET ANCHOR (CRITICAL): The LAST image (Image 3) is a close-up crop of THE TARGET PERSON cut from this group photo. Apply the new outfit ONLY to this EXACT person — identify them by their FACE in the crop, NOT by counting people. They stay at their original position in the group; everyone else stays exactly unchanged.`
+      : "";
     // لقطة بالمبدّلين سابقًا قبل هذه التمريرة (لا تشمل الشخص الحالي):
     const keepClause = multiPerson && swappedSoFar.length
       ? buildKeepSwappedClause(swappedSoFar)
@@ -1192,64 +1257,147 @@ async function runSwapPipeline(
           attempts >= 2 ? targetClause + buildTargetLockClause(sp, srcPersons) : targetClause,
           headwearClause,
           srcPersons.length
-        ) + keepClause + variationHint;
+        ) + keepClause + cropClause + variationHint;
       const images: Array<{ url: string }> = [
         { url: imgForAi },
         { url: refInfo.garmentUrl },
       ];
+      if (targetCrop) images.push({ url: targetCrop }); // Image 3 = قصاصة الهدف
 
-      let outB64: string | undefined;
-      try {
-        const editRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit", async () => {
-          const client = await ensureZaiClient(); // fresh after any auth refresh
-          return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({ prompt, images, size }), 180_000, "garment edit");
-        }, [6_000, 18_000, 40_000, 70_000, 120_000, 180_000]);
-        outB64 = editRes?.data?.[0]?.base64;
-      } catch (e) {
-        if (is429Error(e) && !isContentFilterError(e)) {
-          // 429 survived the FULL retry tail (~7 min) — the cloud AI is
-          // hard-throttled right now. Surface a clear rate-limit message
-          // (شحن تركيبة ميكانيكية خام هنا كان سبب «الملابس كأنها قصّت
-          // بمقص» — لا يعود لهذا المسار أبدًا).
-          throw new SwapHttpError(
-            429,
-            "AI rate limited",
-            "الذكاء الاصطناعي مقيّد حاليًا بسبب كثرة الطلبات (429). انتظر بضع دقائق ثم أعد المحاولة — التقييد مؤقت ويخفّ تلقائيًا."
-          );
-        }
-        if (!isContentFilterError(e)) throw e;
-        // Content-filter → safe retry prompt (same as working pipeline).
+      // ── CROP-SWAP-COMPOSITE (بلاغ المالك 2026-11-28 «النتيجة على الشخص
+      // الخطأ» حتى مع القصاصة المرجعية): النموذج السحابي لا يُحسن تمييز
+      // الأشخاص في تجمّع مزدحم مهما وُصِف الهدف. الحل الجذري: الشخص
+      // المستهدف يُقصّ من الصورة الحالية ويُرسَل وحده للنموذج (مهمة
+      // فردية موثوقة)، والناتج يُلصق في مكانه الأصلي بقناع متدرج الحواف.
+      let edited: Buffer;
+      if (targetCropInfo) {
+        const rect = targetCropInfo.rect;
+        const curRaw = Buffer.from(currentImg.dataUrl.slice(currentImg.dataUrl.indexOf(",") + 1), "base64");
+        const baseCropBuf = await sharp(curRaw)
+          .extract({ left: rect.left, top: rect.top, width: rect.width, height: rect.height })
+          .png()
+          .toBuffer();
+        const cropForAi = `data:image/png;base64,${baseCropBuf.toString("base64")}`;
+        const cropPrompt =
+          buildTryOnPrompt(attempts as 1 | 2 | 3, refInfo.description, true, "", headwearClause, 1) +
+          `\n\nSINGLE-PERSON CROP: this image contains ONLY the target person. Replace their outfit with the EXACT reference garment. Keep the face, hair, headwear, pose, body proportions and the background EXACTLY unchanged — change ONLY the clothing.` + variationHint;
+        const cropImages: Array<{ url: string }> = [
+          { url: cropForAi },
+          { url: refInfo.garmentUrl },
+        ];
+        let cropB64: string | undefined;
         try {
-          const safeRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit safe", async () => {
+          const editRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit crop", async () => {
             const client = await ensureZaiClient();
-            return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
-              prompt:
-                `Fashion photography: This person is wearing ${refInfo.description || "a new stylish garment"}. ` +
-                "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
-                "Exactly five fingers per hand and five toes per foot — same person identity. " +
-                "Apply the new garment with realistic folds and lighting." + targetClause,
-              images: [{ url: imgForAi }],
-              size,
-            }), 180_000, "garment edit safe");
-          });
-          outB64 = safeRes?.data?.[0]?.base64;
-        } catch (safeErr) {
-          if (!isContentFilterError(safeErr)) throw safeErr;
-          console.warn(`[garment-swap] mapping ${mappingNo}: safe prompt also content-filtered`);
-          if (attempts < 3) continue; // next ladder level
-          throw new SwapHttpError(422, "Content policy rejected", CONTENT_FILTER_AR);
+            return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({ prompt: cropPrompt, images: cropImages, size }), 180_000, "garment edit crop");
+          }, [6_000, 18_000, 40_000, 70_000, 120_000, 180_000]);
+          cropB64 = editRes?.data?.[0]?.base64;
+        } catch (e) {
+          if (is429Error(e) && !isContentFilterError(e)) {
+            throw new SwapHttpError(
+              429,
+              "AI rate limited",
+              "الذكاء الاصطناعي مقيّد حاليًا بسبب كثرة الطلبات (429). انتظر بضع دقائق ثم أعد المحاولة — التقييد مؤقت ويخفّ تلقائيًا."
+            );
+          }
+          if (!isContentFilterError(e)) throw e;
+          // Content-filter → safe single-person prompt (بدون كلمات التعديل الحساسة)
+          try {
+            const safeRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit crop safe", async () => {
+              const client = await ensureZaiClient();
+              return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
+                prompt:
+                  `Fashion photography: this person is wearing ${refInfo.description || "a new stylish garment"}. ` +
+                  "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
+                  "Exactly five fingers per hand and five toes per foot — same person identity. " +
+                  "Apply the new garment with realistic folds and lighting.",
+                images: cropImages,
+                size,
+              }), 180_000, "garment edit crop safe");
+            });
+            cropB64 = safeRes?.data?.[0]?.base64;
+          } catch (safeErr) {
+            if (!isContentFilterError(safeErr)) throw safeErr;
+            console.warn(`[garment-swap] mapping ${mappingNo}: crop safe prompt also content-filtered`);
+            if (attempts < 3) continue;
+            throw new SwapHttpError(422, "Content policy rejected", CONTENT_FILTER_AR);
+          }
         }
-      }
-      if (!outB64) throw new Error("AI returned no image");
-      const editedRaw = Buffer.from(outB64, "base64");
-      if (editedRaw.length < 1000) throw new Error("AI result too small");
+        if (!cropB64) throw new Error("AI returned no image (crop path)");
+        const cropRaw = Buffer.from(cropB64, "base64");
+        if (cropRaw.length < 1000) throw new Error("AI result too small (crop path)");
+        // الرقعة تُعاد لأبعاد القصاصة الأصلية (إلغاء أي تمدد) ثم قناع متدرج
+        // الحواف للدمج السلس داخل المشهد دون درزة ظاهرة.
+        const patch = await sharp(cropRaw)
+          .resize(rect.width, rect.height, { fit: "fill", kernel: "lanczos3" })
+          .png()
+          .toBuffer();
+        const feather = 24;
+        const maskSvg = `<svg width="${rect.width}" height="${rect.height}"><rect x="${feather}" y="${feather}" width="${rect.width - 2 * feather}" height="${rect.height - 2 * feather}" rx="36" ry="36" fill="#fff"/></svg>`;
+        const maskPng = await sharp(Buffer.from(maskSvg)).blur(feather / 2).png().toBuffer();
+        const patchMasked = await sharp(patch)
+          .composite([{ input: maskPng, blend: "dest-in" }])
+          .png()
+          .toBuffer();
+        edited = await sharp(curRaw)
+          .composite([{ input: patchMasked, left: rect.left, top: rect.top }])
+          .png()
+          .toBuffer();
+        console.log(`[garment-swap] crop-swap-composite mapping ${mappingNo}: rect=${rect.width}x${rect.height}@(${rect.left},${rect.top})`);
+      } else {
+        let outB64: string | undefined;
+        try {
+          const editRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit", async () => {
+            const client = await ensureZaiClient(); // fresh after any auth refresh
+            return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({ prompt, images, size }), 180_000, "garment edit");
+          }, [6_000, 18_000, 40_000, 70_000, 120_000, 180_000]);
+          outB64 = editRes?.data?.[0]?.base64;
+        } catch (e) {
+          if (is429Error(e) && !isContentFilterError(e)) {
+            // 429 survived the FULL retry tail (~7 min) — the cloud AI is
+            // hard-throttled right now. Surface a clear rate-limit message
+            // (شحن تركيبة ميكانيكية خام هنا كان سبب «الملابس كأنها قصّت
+            // بمقص» — لا يعود لهذا المسار أبدًا).
+            throw new SwapHttpError(
+              429,
+              "AI rate limited",
+              "الذكاء الاصطناعي مقيّد حاليًا بسبب كثرة الطلبات (429). انتظر بضع دقائق ثم أعد المحاولة — التقييد مؤقت ويخفّ تلقائيًا."
+            );
+          }
+          if (!isContentFilterError(e)) throw e;
+          // Content-filter → safe retry prompt (same as working pipeline).
+          try {
+            const safeRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit safe", async () => {
+              const client = await ensureZaiClient();
+              return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
+                prompt:
+                  `Fashion photography: This person is wearing ${refInfo.description || "a new stylish garment"}. ` +
+                  "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
+                  "Exactly five fingers per hand and five toes per foot — same person identity. " +
+                  "Apply the new garment with realistic folds and lighting." + targetClause + cropClause,
+                images: targetCrop ? [{ url: imgForAi }, { url: targetCrop }] : [{ url: imgForAi }],
+                size,
+              }), 180_000, "garment edit safe");
+            });
+            outB64 = safeRes?.data?.[0]?.base64;
+          } catch (safeErr) {
+            if (!isContentFilterError(safeErr)) throw safeErr;
+            console.warn(`[garment-swap] mapping ${mappingNo}: safe prompt also content-filtered`);
+            if (attempts < 3) continue; // next ladder level
+            throw new SwapHttpError(422, "Content policy rejected", CONTENT_FILTER_AR);
+          }
+        }
+        if (!outB64) throw new Error("AI returned no image");
+        const editedRaw = Buffer.from(outB64, "base64");
+        if (editedRaw.length < 1000) throw new Error("AI result too small");
 
-      // INVERSE-STRETCH: cancel the pre-stretch → exact send dimensions,
-      // true proportions and full field of view preserved (proven flow).
-      const edited = await sharp(editedRaw)
-        .resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" })
-        .png()
-        .toBuffer();
+        // INVERSE-STRETCH: cancel the pre-stretch → exact send dimensions,
+        // true proportions and full field of view preserved (proven flow).
+        edited = await sharp(editedRaw)
+          .resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" })
+          .png()
+          .toBuffer();
+      }
 
       // ── FACE LOCK (إلزامي): قبل أي فحص تُلصق وجوه الصورة الأصلية حرفيًا
       // على الناتج — باطن القناع = بكسل الوجه الأصلي، والشعر والغطاء
@@ -1302,8 +1450,8 @@ async function runSwapPipeline(
           60 + ((mappingNo - 1) / mappings.length) * 30
         );
         const cumulativeTargets: VerifyTarget[] = [
-          ...swappedSoFar.map((s) => ({ who: s.who, garment: s.garment })),
-          { who: multiPerson ? personPositionName(sp, srcPersons) : null, garment: refInfo.description },
+          ...swappedSoFar.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
+          { who: multiPerson ? personPositionName(sp, srcPersons) : null, garment: refInfo.description, crop: targetCrop ?? undefined },
         ];
         const verification = await verifySwapResult(
           zai,
@@ -1345,6 +1493,7 @@ async function runSwapPipeline(
       swappedSoFar.push({
         who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
         garment: refInfo.description,
+        crop: targetCrop ?? undefined,
       });
       // Chain: the next mapping edits THIS result. ALWAYS chained — every
       // mapped person must end up changed in the final photo.
@@ -1377,7 +1526,7 @@ async function runSwapPipeline(
         zai,
         currentImg.dataUrl,
         sendImg.dataUrl,
-        swappedSoFar.map((s) => ({ who: s.who, garment: s.garment })),
+        swappedSoFar.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
         srcPersons.length
       );
       if (!finalCheck.targetNotSwapped && !finalCheck.otherPersonsChanged && !finalCheck.wrongPerson) {
@@ -1395,14 +1544,16 @@ async function runSwapPipeline(
       // (النموذج يطبّق التغيير على كل المذكورين معًا — بدل تمريرة لكل
       // شخص تعيد النموذج فيها إفساد غيرهم).
       const missingClause = swappedSoFar
-        .map((s) => `- The ${s.who} MUST be wearing: ${(s.garment || "the new garment").slice(0, 120)}`)
+        .map((s, i) => `- TARGET PERSON ${i + 1} (identified by the face in their close-up crop image${s.crop ? " — Image " + (2 + i) : ""}) MUST be wearing: ${(s.garment || "the new garment").slice(0, 120)}`)
         .join("\n");
+      const repairCrops = swappedSoFar.map((s) => s.crop).filter(Boolean) as string[];
       const repairPrompt = `Photo editing task: this multi-person photo has been partially edited. COMPLETE THE OUTFIT SWAPS — the following person(s) are STILL WEARING THEIR ORIGINAL OUTFIT and must be dressed in their new garments NOW:
 
 ${missingClause}
 
 RULES:
 - EACH person listed above must wear the described new garment in this result — the swap is MISSING for them and must be applied NOW.
+- Identify each target person by their FACE in their close-up crop image — match by face, NOT by counting people or position.
 - Persons already wearing their new garments: keep EXACTLY as-is — do NOT revert, recolor or modify them.
 - Keep every person's face 100% identical, same poses, same positions, same background.
 - Clean collars: no dark/black band or shadow at the top of any new garment.
@@ -1413,7 +1564,10 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
           const client = await ensureZaiClient();
           return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
             prompt: repairPrompt,
-            images: [{ url: await fitToCanvasAspect(currentImg.dataUrl, sizeW, sizeH) }],
+            images: [
+              { url: await fitToCanvasAspect(currentImg.dataUrl, sizeW, sizeH) },
+              ...repairCrops.map((c) => ({ url: c })),
+            ],
             size,
           }), 180_000, "swap repair");
         }, [6_000, 18_000, 40_000]);
