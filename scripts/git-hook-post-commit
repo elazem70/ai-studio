@@ -1,0 +1,53 @@
+#!/bin/bash
+# git post-commit hook — ترقيم الإصدار تلقائيًا (2026-11-09)
+# قرار المالك: تعديل جوهري → major، ميزة جديدة → minor، الباقي → بلا تغيير.
+# المصدر: scripts/git-hook-post-commit (يُثبَّت إلى .git/hooks/post-commit)
+# التثبيت: bash scripts/install-version-hook.sh
+set -u
+# الخطّاف الفعّال يقع في scripts/git-hooks/ (core.hooksPath) وgit يستدعيه
+# وcwd = جذر المشروع — لذا الجذر من git نفسه، لا من dirname $0 (فاشل لأنه
+# يعطي .git أو scripts حسب مكان النسخة).
+P="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[ -z "$P" ] && P="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$P"
+# تنظيف بيئة git الداخلية مبكرًا (لأن الخطّاف نفسه سيلتزم لاحقًا)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES 2>/dev/null || true
+
+SUBJ=$(git log -1 --format=%s 2>/dev/null) || exit 0
+[ -z "$SUBJ" ] && exit 0
+
+# ---- حارس التكرار: التزامات النظام لا تُصنَّف ----
+case "$SUBJ" in
+  "[version]"*) exit 0 ;;              # التزام الترقيم نفسه
+  "daily auto-backup"*) exit 0 ;;
+  *"auto-committed at end-of-session"*) exit 0 ;;
+  *-cron) exit 0 ;;
+esac
+
+# ---- التصنيف عبر المحرك الموحد (وضع تجريبي) ----
+OUT=$(bash scripts/bump-version.sh classify "$SUBJ" --dry-run 2>/dev/null) || exit 0
+case "$OUT" in
+  no-bump*) exit 0 ;;
+  *major*) TYPE="major" ;;
+  *minor*) TYPE="minor" ;;
+  *) exit 0 ;;
+esac
+
+# ---- التطبيق + التزام الترقيم (مع تنظيف بيئة git الداخلية) ----
+RESULT=$(bash scripts/bump-version.sh "$TYPE" 2>/dev/null) || exit 0
+NEWVER=$(echo "$RESULT" | awk '{print $3}')
+if [ -n "$NEWVER" ] && [ -n "$(git status --porcelain package.json 2>/dev/null)" ]; then
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES 2>/dev/null || true
+  git add package.json
+  git commit -m "[version] bump to $NEWVER — $TYPE ($SUBJ)" >/dev/null 2>&1 || true
+  # ---- علامة الإصدار + دفعها (طلب المالك 2026-11-15: الرقم يجب أن يظهر في GitHub) ----
+  # تُنشأ العلامة على التزام الترقيم نفسه (الذي يحمل package.json المحدّث)،
+  # ثم يُدفع الفرع والعلامة معًا؛ الفشل لا يفسد الترقيم المحلي.
+  if git tag -a "v$NEWVER" -m "الإصدار $NEWVER — $SUBJ" 2>/dev/null; then
+    git push origin main "v$NEWVER" >/dev/null 2>&1 || true
+    echo "[version-hook] $RESULT + tag v$NEWVER (pushed)"
+  else
+    echo "[version-hook] $RESULT (tag v$NEWVER موجود مسبقًا)"
+  fi
+fi
+exit 0
