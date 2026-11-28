@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { ZoomBox } from "@/components/shared/zoom-box";
 import { useBoxHistory } from "@/hooks/use-box-history";
 import { BoxHistoryButtons } from "@/components/shared/box-history-buttons";
+import { HairTools } from "@/components/shared/hair-tools";
 import { cn } from "@/lib/utils";
 import { Loader2, UploadCloud, Download, Trash2, X, Sparkles, RefreshCw, Sun, Settings, Clock, Zap, CheckCircle2, Scissors, Film, Hash, Timer, Plus, Merge, Crop, AlertTriangle, ArrowRight, Users, Shirt, Link2, ArrowLeft, ScanFace, Volume2 } from "lucide-react";
 import { EnhancePromptButton } from "@/components/shared/enhance-prompt-button";
@@ -2596,6 +2597,19 @@ function VideoSwapService({
                 </span>
               </div>
             </div>
+          )}
+
+          {/* أدوات الشعر والغطاء على صورة المرجع — طلب المالك 2026-11-28
+              (الأدوات الأربع في جميع صفحات المشروع) */}
+          {refUrl && refPath && (
+            <HairTools
+              imagePath={refPath}
+              onApplied={(r) => {
+                setRefUrl(r.url);
+                setRefPath(r.path || refPath);
+              }}
+              targetLabel={isAr ? "الصورة المرجع في محرر الفيديو" : "video reference image"}
+            />
           )}
         </div>
 

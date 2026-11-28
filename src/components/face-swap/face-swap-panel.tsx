@@ -11,6 +11,7 @@ import { ZoomBox } from "@/components/shared/zoom-box";
 import { useBoxHistory } from "@/hooks/use-box-history";
 import { BoxHistoryButtons } from "@/components/shared/box-history-buttons";
 import { useImageStore, type UploadedImage } from "@/stores/image-store";
+import { HairTools } from "@/components/shared/hair-tools";
 import {
   Loader2,
   Upload,
@@ -852,6 +853,19 @@ function FaceSwapApp() {
               />
             )}
           </Card>
+
+          {/* أدوات الشعر والغطاء — طلب المالك 2026-11-28 (الأدوات الأربع في
+              جميع صفحات المشروع): تعمل على المصدر وتحدّث المعاينة والمخزن */}
+          {u && faceSwapSource?.path && (
+            <HairTools
+              imagePath={faceSwapSource.path}
+              onApplied={(r) => {
+                m(r.url);
+                setFaceSwapSource({ ...faceSwapSource, url: r.url, path: r.path || faceSwapSource.path, width: r.width, height: r.height });
+              }}
+              targetLabel="الصورة المصدر في تبديل الوجه"
+            />
+          )}
 
           {/* Face reference card — fuchsia gradient (MULTI-REFERENCE) */}
           <Card className="p-4 space-y-3 border-fuchsia-500/30 bg-gradient-to-br from-fuchsia-50 via-white to-pink-50 dark:from-fuchsia-950/20 dark:via-card dark:to-pink-950/20">

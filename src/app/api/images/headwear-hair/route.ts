@@ -8,6 +8,15 @@
  *   action = "hair-color"      → تغيير لون الشعر فقط (لأي صورة، حتى بلا غطاء)
  *              + colorId أو boxColors [{sourceIndex, colorId}]
  *
+ * التوسعة 2026-11-28 (طلب المالك: «طول الشعر وقصة الشعر في جميع صفحات
+ * المشروع»): عمليتان جديدتان بنفس الضمانات (قفل الوجوه + غير متزامنة +
+ * فشل سريع عند استنفاد الحصة):
+ *
+ *   action = "hair-length"     → تغيير طول الشعر فقط (lengthId أو boxTargets)
+ *   action = "hairstyle"       → تغيير قصة الشعر فقط (styleId أو boxTargets)
+ *
+ *   boxTargets = [{sourceIndex, lengthId?, styleId?}] — تحديد لكل شخص على حدة.
+ *
  * الضمانات (نفس عقيدة garment-swap):
  *  - قفل الوجوه: بعد كل توليد تُلصق وجوه الأصل بكسل-بكسل (/restore-faces)
  *  - فشل سريع عند حصة مستنفدة (isSustainedThrottle)
@@ -21,6 +30,7 @@ import path from "path";
 import sharp from "sharp";
 import { resolveFilePath, dataRootSync } from "@/lib/security/resolve-file-path";
 import { HAIR_COLORS, HAIR_COLOR_NATURAL_ID, type HairColor } from "@/lib/hair-colors";
+import { getHairLength, getHairStyle, type HairOption } from "@/lib/hair-options";
 import { createTask, updateTask } from "@/lib/task-store";
 import { getGatewayZai, isSustainedThrottle } from "@/lib/ai-gateway";
 import { trackUsage } from "@/lib/usage";
@@ -99,9 +109,16 @@ async function restoreFaces(
 export async function POST(req: NextRequest) {
   trackUsage("headwear_hair");
   const body = await req.json().catch(() => ({}));
-  const action: "remove-headwear" | "hair-color" | undefined = body?.action;
-  if (action !== "remove-headwear" && action !== "hair-color") {
-    return NextResponse.json({ error: "Invalid action", message: "action يجب أن تكون remove-headwear أو hair-color" }, { status: 400 });
+  const action: "remove-headwear" | "hair-color" | "hair-length" | "hairstyle" | undefined = body?.action;
+  const ACTIONS = ["remove-headwear", "hair-color", "hair-length", "hairstyle"] as const;
+  const AR_LABEL: Record<(typeof ACTIONS)[number], string> = {
+    "remove-headwear": "نزع غطاء الرأس",
+    "hair-color": "لون الشعر",
+    "hair-length": "طول الشعر",
+    "hairstyle": "قصة الشعر",
+  };
+  if (!action || !ACTIONS.includes(action)) {
+    return NextResponse.json({ error: "Invalid action", message: "action يجب أن تكون remove-headwear أو hair-color أو hair-length أو hairstyle" }, { status: 400 });
   }
   if (!body.sourcePath) return NextResponse.json({ error: "Missing sourcePath" }, { status: 400 });
   try { body.sourcePath = await resolveFilePath(body.sourcePath); } catch { return NextResponse.json({ error: "Source not found" }, { status: 404 }); }
@@ -116,7 +133,24 @@ export async function POST(req: NextRequest) {
         .map((b: any) => ({ sourceIndex: Number(b.sourceIndex), color: b?.colorId ? findColor(String(b.colorId)) : undefined }))
     : [];
 
-  const taskId = createTask(action === "remove-headwear" ? "نزع غطاء الرأس" : "لون الشعر");
+  // تحديد الطول/القصة: قيمة واحدة للصورة كلها (lengthId/styleId) أو لكل
+  // مربع boxTargets [{sourceIndex, lengthId?, styleId?}]
+  const wholeLength: HairOption | undefined = body.lengthId ? getHairLength(String(body.lengthId)) : undefined;
+  if (body.lengthId && !wholeLength) return NextResponse.json({ error: "Unknown lengthId" }, { status: 400 });
+  const wholeStyle: HairOption | undefined = body.styleId ? getHairStyle(String(body.styleId)) : undefined;
+  if (body.styleId && !wholeStyle) return NextResponse.json({ error: "Unknown styleId" }, { status: 400 });
+  const boxTargets: Array<{ sourceIndex: number; length?: HairOption; style?: HairOption }> = Array.isArray(body.boxTargets)
+    ? body.boxTargets
+        .filter((b: any) => Number.isInteger(Number(b?.sourceIndex)))
+        .slice(0, 6)
+        .map((b: any) => ({
+          sourceIndex: Number(b.sourceIndex),
+          length: b?.lengthId ? getHairLength(String(b.lengthId)) : undefined,
+          style: b?.styleId ? getHairStyle(String(b.styleId)) : undefined,
+        }))
+    : [];
+
+  const taskId = createTask(AR_LABEL[action]);
   (async () => {
     try {
       if (isSustainedThrottle()) {
@@ -157,7 +191,7 @@ export async function POST(req: NextRequest) {
           "- Do not change anyone's face or add makeup. No seams, no borders." +
           wholeClause +
           (colorClauses.length ? `\nHair colors per person (critical):\n- ${colorClauses.join("\n- ")}` : "");
-      } else {
+      } else if (action === "hair-color") {
         const colorClauses: string[] = [];
         for (const b of boxColors) {
           if (b.color) colorClauses.push(`${posName(b.sourceIndex)}: hair color must become ${b.color.en} (${b.color.hex})`);
@@ -175,6 +209,46 @@ export async function POST(req: NextRequest) {
           "- Only the hair COLOR changes; texture stays natural and realistic. No seams." +
           wholeClause +
           (colorClauses.length ? `\nPer person (critical):\n- ${colorClauses.join("\n- ")}` : "");
+      } else if (action === "hair-length") {
+        // طول الشعر فقط (طلب المالك 2026-11-28) — اللون والقصة والوجه والغطاء
+        // والملابس تبقى كما هي حرفياً.
+        const lenClauses: string[] = [];
+        for (const b of boxTargets) {
+          if (b.length) lenClauses.push(`${posName(b.sourceIndex)}: hair length must become ${b.length.en}`);
+        }
+        const wholeLenClause = wholeLength
+          ? ` Every person's hair length must become ${wholeLength.en}.`
+          : "";
+        if (!wholeLenClause && !lenClauses.length) {
+          updateTask(taskId, { status: "error", error: "لم يُحدد الطول — مرّر lengthId أو boxTargets" });
+          return;
+        }
+        prompt =
+          "Change ONLY the hair LENGTH as specified below.\n" +
+          "- Keep the same hair color, same hairstyle style, faces, identity, expressions, headwear (if any), clothing, pose and background COMPLETELY unchanged.\n" +
+          "- The new hair length must look completely natural and realistic: correct hairline, natural volume, realistic texture, matching each person's age. No seams, no borders." +
+          wholeLenClause +
+          (lenClauses.length ? `\nPer person (critical):\n- ${lenClauses.join("\n- ")}` : "");
+      } else {
+        // قصة الشعر فقط (طلب المالك 2026-11-28) — اللون والطول والوجه والغطاء
+        // والملابس تبقى كما هي حرفياً.
+        const styleClauses: string[] = [];
+        for (const b of boxTargets) {
+          if (b.style) styleClauses.push(`${posName(b.sourceIndex)}: hairstyle must become ${b.style.en}`);
+        }
+        const wholeStyleClause = wholeStyle
+          ? ` Every person's hairstyle must become ${wholeStyle.en}.`
+          : "";
+        if (!wholeStyleClause && !styleClauses.length) {
+          updateTask(taskId, { status: "error", error: "لم تُحدد القصة — مرّر styleId أو boxTargets" });
+          return;
+        }
+        prompt =
+          "Change ONLY the hairstyle (the hair shape/cut/styling) as specified below.\n" +
+          "- Keep the same hair color, same hair length, faces, identity, expressions, headwear (if any), clothing, pose and background COMPLETELY unchanged.\n" +
+          "- The new hairstyle must look completely natural and realistic, matching each person's age and gender. No seams, no borders." +
+          wholeStyleClause +
+          (styleClauses.length ? `\nPer person (critical):\n- ${styleClauses.join("\n- ")}` : "");
       }
 
       updateTask(taskId, { progress: 30 });

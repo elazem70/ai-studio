@@ -27,6 +27,7 @@ import {
 } from "@/components/panels/lazy-panels";
 import { useUIStore } from "@/stores/ui-store";
 import { useImageStore, type StudioSnapshot } from "@/stores/image-store";
+import { HairTools } from "@/components/shared/hair-tools";
 
 const ADMIN_TABS = ["modelManager", "agents", "system", "developer", "users"];
 
@@ -57,6 +58,10 @@ export default function Home() {
   }, [authUser, activeTab, setActiveTab]);
 
   const restoreStudioSnapshot = useImageStore((s) => s.restoreStudioSnapshot);
+  // أدوات الشعر والغطاء تعمل على الصورة المصدر في الاستوديو (طلب المالك
+  // 2026-11-28: الأدوات الأربع في جميع صفحات المشروع)
+  const studioSource = useImageStore((s) => s.source);
+  const setStudioSource = useImageStore((s) => s.setSource);
   useEffect(() => {
     const onUndoRedo = (e: Event) => {
       const detail = (e as CustomEvent).detail;
@@ -85,6 +90,17 @@ export default function Home() {
               <ResultsPanel />
             </div>
             <GarmentMappingCard />
+            {/* أدوات الشعر والغطاء — في عمود الصورة المصدر (طلب 2026-11-28) */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <HairTools
+                imagePath={studioSource?.path}
+                onApplied={(r) => {
+                  if (!studioSource) return;
+                  setStudioSource({ ...studioSource, url: r.url, path: r.path || studioSource.path, width: r.width, height: r.height });
+                }}
+                targetLabel="الصورة المصدر في الاستوديو"
+              />
+            </div>
             <ControlBar />
           </>
         )}

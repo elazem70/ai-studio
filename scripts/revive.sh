@@ -10,7 +10,9 @@ PY=/home/z/.venv/bin/python3
 echo "== 1) إصلاح أضرار التدوير =="
 [ -f var/db/custom.db ] && [ ! -f db/custom.db ] && mkdir -p db && cp var/db/custom.db db/custom.db && echo "- القاعدة استُعيدت من المرآة"
 mkdir -p data/uploads data/results data/backups/live/uploads data/backups/live/results scripts/test-assets
-touch data/web-restart.log
+# سجل إحياء الويب — مسار مطلق في /tmp (بروتوكول الحارس 2026-11-28):
+# daemon-spawn.py يعمل chdir("/") قبل فتح السجل فالمسار النسبي ينكسر.
+touch /tmp/web-restart.log data/web-restart.log
 D=$(git status --porcelain 2>/dev/null | awk '$1=="D"{print $2}')
 [ -n "$D" ] && echo "$D" | xargs git checkout -- && echo "- ملفات متتبعة استُعادت: $(echo "$D" | wc -l)"
 
@@ -23,7 +25,7 @@ echo "قبل: 3000=$code3000/3030=$ok3030/3031=$ok3031"
 echo "== 3) إحياء الميت =="
 if [ "$code3000" != "200" ]; then
   echo "- إحياء 3000 (يعيد البناء ذاتيًا إن لزم)..."
-  $PY scripts/daemon-spawn.py data/web-restart.log bash scripts/start-production.sh
+  $PY scripts/daemon-spawn.py /tmp/web-restart.log bash scripts/start-production.sh
   for i in $(seq 1 36); do
     sleep 5
     code3000=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://localhost:3000/)
