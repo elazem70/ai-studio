@@ -1,4 +1,4 @@
-import { dataRootSync } from "@/lib/security/resolve-file-path";
+import { dataRootSync, resolveFilePath } from "@/lib/security/resolve-file-path";
 const DATA_ROOT = dataRootSync();
 import { NextRequest, NextResponse } from "next/server";
 import { promises as fs } from "fs";
@@ -81,8 +81,19 @@ export async function POST(req: NextRequest) {
   if (!body.sourcePath) {
     return NextResponse.json({ error: "Missing sourcePath" }, { status: 400 });
   }
+  /* إصلاح 2026-11-28 (فحص أدوات ما بعد الدمج): كان المسار يفحص
+   * body.sourcePath مباشرة بـ fs.access — بينما ترسل الواجهة الشكل النسبي
+   * "data/uploads/…" (شكل path الذي يعيده الرفع) فيفشل الوصول دائمًا
+   * بـ «Source not found» حتى مع صورة موجودة. بقية الأدوات تمر عبر
+   * resolveFilePath (شبكة الجذور + شفاء مرآة var) — تطبيق نفس النمط. */
+  let srcAbs: string;
   try {
-    await fs.access(body.sourcePath);
+    srcAbs = await resolveFilePath(body.sourcePath);
+  } catch {
+    return NextResponse.json({ error: "Source not found" }, { status: 404 });
+  }
+  try {
+    await fs.access(srcAbs);
   } catch {
     return NextResponse.json({ error: "Source not found" }, { status: 404 });
   }
@@ -91,6 +102,7 @@ export async function POST(req: NextRequest) {
 
   let backgroundPrompt = "";
   let fallbackColor = "#1a1a2e";
+  let bgAbs: string | null = null;
 
   if (body.mode === "description" && body.backgroundDescription) {
     backgroundPrompt = body.backgroundDescription;
@@ -108,7 +120,12 @@ export async function POST(req: NextRequest) {
     }
   } else if (body.mode === "image" && body.backgroundImagePath) {
     try {
-      await fs.access(body.backgroundImagePath);
+      bgAbs = await resolveFilePath(body.backgroundImagePath);
+    } catch {
+      return NextResponse.json({ error: "Background image not found" }, { status: 404 });
+    }
+    try {
+      await fs.access(bgAbs);
     } catch {
       return NextResponse.json({ error: "Background image not found" }, { status: 404 });
     }
@@ -125,7 +142,7 @@ export async function POST(req: NextRequest) {
   const keepHeadwear = typeof body?.keepHeadwear === "boolean" ? body.keepHeadwear : undefined;
   if (keepHeadwear === undefined) {
     try {
-      const chk = await detectHeadwearFile(body.sourcePath);
+      const chk = await detectHeadwearFile(srcAbs);
       if (needsHeadwearAsk(chk)) return NextResponse.json(headwearConfirmResponse(chk));
     } catch { /* فشل الكشف لا يحجب الخدمة */ }
   }
@@ -134,10 +151,10 @@ export async function POST(req: NextRequest) {
   try {
     // If background image mode, load the reference image to send alongside
     const extraImages: Array<{ url: string }> = [];
-    if (body.mode === "image" && body.backgroundImagePath) {
-      const bgExt = path.extname(body.backgroundImagePath).toLowerCase();
+    if (body.mode === "image" && bgAbs) {
+      const bgExt = path.extname(bgAbs).toLowerCase();
       const bgMime = bgExt === ".png" ? "image/png" : "image/jpeg";
-      const bgB64 = (await fs.readFile(body.backgroundImagePath)).toString("base64");
+      const bgB64 = (await fs.readFile(bgAbs)).toString("base64");
       extraImages.push({ url: `data:${bgMime};base64,${bgB64}` });
     }
 
@@ -164,7 +181,7 @@ RESULT: A photorealistic image where the subject is naturally placed in the new 
     // Frame-locked: no backend center-crop, result at the source's exact
     // dimensions. edgeLock=false — the background (border bands) changes.
     const result = await aiEditFrameLocked({
-      sourcePath: body.sourcePath,
+      sourcePath: srcAbs,
       prompt,
       edgeLock: false,
       extraImages,
