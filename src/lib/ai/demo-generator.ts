@@ -108,20 +108,26 @@ export async function generateDemoResult(
     }
   }
 
-  const results: DemoGenerateResult[] = [];
-  for (let i = 0; i < input.numResults; i++) {
-    const seed = input.seed + i * 7919; // vary seed per result
-    const result = await generateOne({
-      ...input,
-      seed,
-      sourceW,
-      sourceH,
-      garmentW,
-      garmentH,
-      hasGarment,
-    });
-    results.push(result);
-  }
+  // PERF (2026-11-16): generate the numResults variants in PARALLEL instead
+  // of sequentially. Each result is fully independent (its own seed → its
+  // own files), and each one is a decode/composite pipeline with idle I/O —
+  // overlapping them cuts wall time roughly by the number of results
+  // (e.g. 4 results ≈ 4x faster on the result batch). File names include
+  // the seed + a random suffix, so parallel writes never collide.
+  const results: DemoGenerateResult[] = await Promise.all(
+    Array.from({ length: input.numResults }, (_, i) => {
+      const seed = input.seed + i * 7919; // vary seed per result
+      return generateOne({
+        ...input,
+        seed,
+        sourceW,
+        sourceH,
+        garmentW,
+        garmentH,
+        hasGarment,
+      });
+    })
+  );
   return results;
 }
 

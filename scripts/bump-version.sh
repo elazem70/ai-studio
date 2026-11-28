@@ -55,8 +55,9 @@ case "$MODE" in
     if [ "$t" = "none" ] && echo "$MSG" | grep -qiE "جوهرية|جوهري|breaking|rewrite|إعادة كتابة|إعادة بناء كاملة|MAJOR"; then
       t="major"
     fi
-    # ميزة جديدة
-    if [ "$t" = "none" ] && echo "$MSG" | grep -qiE "ميزة|feat|feature|إضافة أداة|إضافة ميزة|دعم |MINOR"; then
+    # ميزة جديدة — عبارة صريحة فقط (بلاغ المالك 2026-11-16: كلمة الدعمِ
+    # المجردة كانت ترفع الرقم مع كل إصلاح يذكرها عابرًا مثل «دعم الفرع»)
+    if [ "$t" = "none" ] && echo "$MSG" | grep -qiE "ميزة|feat|feature|إضافة أداة|إضافة ميزة|إضافة دعم|دعم جديد|MINOR"; then
       t="minor"
     fi
     if [ "$t" = "none" ]; then

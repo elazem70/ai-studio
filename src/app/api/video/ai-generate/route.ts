@@ -61,6 +61,9 @@ export async function GET(req: NextRequest) {
  *   speed?: 0.25|0.5|0.75|1|1.5|2|4,
  *   resolution?: "480p"|"720p"|"1080p"|"2k"|"4k",
  *   format?: "mp4"|"webm"|"mov"|"avi"|"mkv"|"gif",
+ *   production?: { style?: "natural"|"realistic"|"cinematic"|"documentary"|"dramatic"|"anime"|"3d"|"fantasy"|"neon"|"warm"|"bw"|"commercial"|"dreamy",
+ *                  camera?: "auto"|"static"|"dolly-in"|"dolly-out"|"tracking"|"orbit"|"aerial"|"handheld"|"pan",
+ *                  lighting?: "auto"|"natural-light"|"golden-hour"|"neon-light"|"dramatic-light"|"soft-light"|"studio"|"night" },
  *   voice?: { enabled, character: "woman"|"man"|"girl"|"boy"|"narrator-m"|"narrator-f"|"deep-m",
  *             language, customLanguage?, text?, speechSpeed? }
  * }
@@ -84,6 +87,13 @@ export async function POST(req: NextRequest) {
       speed: body?.speed,
       resolution: body?.resolution,
       format: body?.format,
+      production: body?.production && typeof body.production === "object"
+        ? {
+            style: body.production.style,
+            camera: body.production.camera,
+            lighting: body.production.lighting,
+          }
+        : undefined,
       voice: body?.voice,
     });
     return NextResponse.json({ ok: true, jobId: job.jobId, model: job.model });

@@ -28,6 +28,7 @@
  */
 
 import { db } from "@/lib/db";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export type LLMProvider =
   | "groq"
@@ -542,8 +543,7 @@ async function callCloudflare(messages: LLMMessage[], options: LLMOptions, apiKe
 async function callZAI(messages: LLMMessage[], options: LLMOptions): Promise<LLMResponse> {
   const model = options.model || DEFAULT_MODELS.zai;
   const start = Date.now();
-  const ZAIModule = await import("z-ai-web-dev-sdk");
-  const zai = await ZAIModule.default.create();
+  const zai = await getGatewayZai();
   const completion = await zai.chat.completions.create({
     messages,
     thinking: { type: "disabled" } as any,

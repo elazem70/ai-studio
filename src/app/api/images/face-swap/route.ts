@@ -124,18 +124,33 @@ async function _POST_impl(req: NextRequest) {
     // Optional face selection: sourceIndex / faceIndex (0 = largest face)
     // or a full mappings list [{ sourceIndex, faceIndex }] for multi-merge
     // (e.g. reference face ① → source face ② AND reference ② → source ①).
-    // failOn:none (2026-11-13): صور JPEG غير قياسية (من الهواتف/واتساب) تُطلق
-    // تحذير libjpeg "Invalid SOS parameters for sequential JPEG" أثناء فك
-    // الترميز الكامل — sharp الافتراضي يرفضها فيفشل تبديل الوجه رغم أن الصورة
-    // تُعرض وتُرفع بسلام. نفس أسلوب garment-swap المحصّن.
-    const srcPng = await sharp(srcBuf, { failOn: "none" }).png().toBuffer();
-    const facePng = await sharp(faceBuf, { failOn: "none" }).png().toBuffer();
-    const srcB64 = srcPng.toString("base64");
-    const faceB64 = facePng.toString("base64");
+    // PERF (2026-11-16): stop re-encoding inputs to PNG before sending them
+    // to the Python service. The old path did sharp decode → PNG encode
+    // (~2-4s per 12MP photo) → base64 of a 3-5x LARGER payload (~30MB JSON
+    // vs ~4MB). The Python side (_load_image → PIL) decodes JPEG/PNG/WebP/
+    // TIFF natively, so for those formats we send the ORIGINAL bytes:
+    // identical pixels (uploads are already EXIF-oriented by /api/upload),
+    // ~7x smaller JSON, several seconds saved per swap. Anything else
+    // (avif/gif/heic…) still goes through the PNG fallback.
+    const toServiceDataUrl = async (buf: Buffer): Promise<string> => {
+      const meta = await sharp(buf, { failOn: "none" }).metadata();
+      const mime =
+        meta.format === "jpeg" ? "image/jpeg" :
+        meta.format === "png" ? "image/png" :
+        meta.format === "webp" ? "image/webp" :
+        meta.format === "tiff" ? "image/tiff" : null;
+      if (mime) return `data:${mime};base64,${buf.toString("base64")}`;
+      const png = await sharp(buf, { failOn: "none" }).png().toBuffer();
+      return `data:image/png;base64,${png.toString("base64")}`;
+    };
+    const [srcDataUrl, faceDataUrl] = await Promise.all([
+      toServiceDataUrl(srcBuf),
+      toServiceDataUrl(faceBuf),
+    ]);
 
     const swapPayload: Record<string, unknown> = {
-      source: `data:image/png;base64,${srcB64}`,
-      face: `data:image/png;base64,${faceB64}`,
+      source: srcDataUrl,
+      face: faceDataUrl,
     };
     const rawMappings = Array.isArray(body.mappings) ? body.mappings : null;
     if (rawMappings) {

@@ -20,6 +20,7 @@ import path from "path";
 import sharp from "sharp";
 import { logEvent } from "@/lib/logger";
 import { dataRootSync } from "@/lib/security/resolve-file-path";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 const SWAP_SERVICE = "http://localhost:3030";
 const LAMA_SERVICE = "http://localhost:3031";
@@ -61,8 +62,7 @@ export interface ScenePlan {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 async function getZai() {
-  const Z = (await import("z-ai-web-dev-sdk")).default;
-  return Z.create();
+  return getGatewayZai();
 }
 
 // ============================================================

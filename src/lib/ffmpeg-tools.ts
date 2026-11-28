@@ -87,13 +87,22 @@ export async function synthMusic(outWav: string, seconds: number, mood: "ambient
 // التدرج اللوني حسب النمط
 // ============================================================
 
-export type VideoStyle = "cinematic" | "realistic" | "warm" | "bw";
+export type VideoStyle =
+  | "cinematic" | "realistic" | "warm" | "bw"
+  | "natural" | "documentary" | "neon" | "dreamy"
+  | "cool" | "vintage"; // طلب المالك 2026-11-16: توسيع أنماط إنتاج الفيديو
 
 const STYLE_VF: Record<VideoStyle, string[]> = {
   cinematic: ["colorbalance=rs=-0.04:bs=0.07", "eq=contrast=1.07:saturation=1.04:brightness=-0.01", "vignette=PI/5"],
   realistic: ["unsharp=5:5:0.35", "eq=contrast=1.02:saturation=1.02"],
   warm: ["colorbalance=rs=0.07:gs=0.02:bs=-0.05", "eq=contrast=1.04:saturation=1.08"],
   bw: ["hue=s=0", "eq=contrast=1.12:brightness=-0.01", "vignette=PI/6"],
+  natural: ["unsharp=3:3:0.25", "eq=contrast=1.0:saturation=1.02"],
+  documentary: ["eq=contrast=1.03:saturation=0.92", "unsharp=3:3:0.2"],
+  neon: ["eq=contrast=1.18:saturation=1.42:brightness=-0.02", "colorbalance=rs=-0.05:bs=0.12:ms=0.06", "vignette=PI/5"],
+  dreamy: ["eq=contrast=0.92:saturation=1.08:brightness=0.03", "gblur=sigma=0.6", "vignette=PI/7"],
+  cool: ["colorbalance=rs=-0.07:bs=0.09", "eq=contrast=1.05:saturation=1.02"],
+  vintage: ["hue=s=0.65", "colorbalance=rs=0.06:bs=-0.04", "eq=contrast=0.98:brightness=0.01", "vignette=PI/5"],
 };
 
 export interface PackageOpts {

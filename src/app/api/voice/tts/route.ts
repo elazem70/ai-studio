@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { logEvent } from "@/lib/logger";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -41,8 +42,7 @@ export async function POST(req: NextRequest) {
     }
     const first = chunks[0] ?? text.slice(0, MAX);
 
-    const Z = (await import("z-ai-web-dev-sdk")).default;
-    const zai = await Z.create();
+    const zai = await getGatewayZai();
     const response = await zai.audio.tts.create({
       input: first,
       voice,

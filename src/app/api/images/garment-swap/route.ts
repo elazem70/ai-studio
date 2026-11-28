@@ -856,8 +856,12 @@ async function headwearMismatchConfirm(params: SwapParams) {
           for (const ev of evaluated) {
             if (!ev) continue;
             asks.push({
+              // تكامل مع نوع المالك 2026-11-18: فهرس الشخص يربط قائمة لون
+              // الشعر بالمربع الصحيح + srcUncertain للفحص الفاشل (سؤال شرطي)
+              sourceIndex: ev.mp.sourceIndex,
               srcType: ev.srcChk.type,
               refType: ev.refChk.type,
+              srcUncertain: ev.srcChk.uncertain,
               srcLabelAr: personPositionAr(ev.mp.sourceIndex, srcTotal) ?? "",
               srcLabelEn: personPositionName(ev.sp, srcPersons) ?? "",
               refLabelAr: multiRef ? `مرجعه صورة المرجع ${ordinalAr(ev.mp.refImage + 1)}` : "مرجعه",

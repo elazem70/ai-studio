@@ -22,6 +22,7 @@ import {
 } from "@/lib/composer-engine";
 import { trackUsage } from "@/lib/usage";
 import { detectHeadwearFile, needsHeadwearAsk, buildHeadwearClause, headwearConfirmResponse } from "@/lib/headwear";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 const DATA_ROOT = dataRootSync();
 const R = path.join(DATA_ROOT, "results");
@@ -194,8 +195,7 @@ export async function POST(req: NextRequest) {
 
       if (mode === "edit") {
         updateTask(taskId, { progress: 40, phase: "apply", meta: { mode, size: plan.size } });
-        const zaiMod = await import("z-ai-web-dev-sdk");
-        const zai = await zaiMod.default.create();
+        const zai = await getGatewayZai();
         const buf = await sharp(resultResolved!)
           .rotate()
           .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true })

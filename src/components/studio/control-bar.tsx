@@ -5,7 +5,6 @@ import { useImageStore } from "@/stores/image-store";
 import { useTryOnStore } from "@/stores/tryon-store";
 import { useSettingsStore, getEffectiveSettings } from "@/stores/settings-store";
 import { useUIStore } from "@/stores/ui-store";
-import { postWithHeadwearConfirm } from "@/lib/headwear-client";
 import { useModeStore } from "@/stores/mode-store";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
@@ -26,6 +25,7 @@ import { AdvancedSettings } from "@/components/settings/advanced-settings";
 import { Progress } from "@/components/ui/progress";
 import { ProjectSaveDialog } from "@/components/projects/project-save-dialog";
 import { TargetSelector } from "@/components/shared/target-selector";
+import { EnhancePromptButton } from "@/components/shared/enhance-prompt-button";
 import { useGarmentMappingStore } from "@/stores/garment-mapping-store";
 import { Link2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -116,26 +116,33 @@ export function ControlBar() {
       // kills such long connections and the UI showed a false failure while
       // the server actually succeeded. So: start a background job (returns a
       // jobId in <1s), then poll its status with short-lived requests.
-      const hw = await postWithHeadwearConfirm("/api/images/garment-swap", {
-        sourcePath: source.path || source.url,
-        // MULTI-REFERENCE: every mapping row points at its own image.
-        garmentPaths: refImgs.map((g) => g.path || g.url),
-        garmentPath: refImgs[0]?.path || refImgs[0]?.url, // legacy compat
-        mappings: mp.mappings.map((m) => ({
-          sourceIndex: m.sourceIndex,
-          refIndex: m.refIndex,
-          refImage: m.refImage ?? 0,
-        })),
-        // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
-        numResults: getEffectiveSettings(settings).numResults,
-        async: true,
+      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا سؤال
+      // غطاء الرأس ولا بوابات — الخط القديم هو المرجع المعتمد.
+      const res = await fetch("/api/images/garment-swap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourcePath: source.path || source.url,
+          // MULTI-REFERENCE: every mapping row points at its own image.
+          garmentPaths: refImgs.map((g) => g.path || g.url),
+          garmentPath: refImgs[0]?.path || refImgs[0]?.url, // legacy compat
+          mappings: mp.mappings.map((m) => ({
+            sourceIndex: m.sourceIndex,
+            refIndex: m.refIndex,
+            refImage: m.refImage ?? 0,
+          })),
+          // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
+          numResults: getEffectiveSettings(settings).numResults,
+          async: true,
+        }),
       });
-      if (!hw) return; // أُلغيت العملية عند سؤال غطاء الرأس
-      const res = hw.r;
-      const d = hw.d;
+      const d = await res.json().catch(() => ({}));
       if (!res.ok || !d?.jobId) {
-        // 429 انشغال = المهمة السابقة لا تزال تعمل في الخلفية — تنبيه انتظار لا فشل
-        if (res.status === 429 || d?.busyWith) {
+        /* 429 بثلاث نكهات (بلاغ «احتساب الحصص» 2026-11-17): busyWith =
+         * المهمة السابقة تزال تعمل. مقيّد/مشغول = ضغط لحظي مؤقت لا فشل
+         * حقيقي ولا استنفاد حصة — عنوان هادئ بدل «فشل تبديل الملابس»
+         * الذي كان يوحي بمشكلة في حساب المستخدم. غير ذلك = فشل فعلي. */
+        if (res.status === 429 && d?.busyWith) {
           toast({
             title: locale === "ar" ? "⏳ التبديل السابق لا يزال جاريًا" : "⏳ Previous swap still running",
             description: locale === "ar"
@@ -144,9 +151,12 @@ export function ControlBar() {
           });
           return;
         }
+        const limitedMsg = res.status === 429 || /مقيّد|مشغول|rate limited|too many requests|429/i.test(String(d?.message ?? d?.error ?? ""));
         setError("errors.generationFailed", d.message || d.error);
         toast({
-          title: locale === "ar" ? "فشل تبديل الملابس" : "Garment swap failed",
+          title: limitedMsg
+            ? (locale === "ar" ? "⏳ الذكاء الاصطناعي مشغول مؤقتًا — أعد المحاولة بعد دقيقة" : "⏳ AI is busy right now — retry in a minute")
+            : (locale === "ar" ? "فشل تبديل الملابس" : "Garment swap failed"),
           description: d.message || d.error,
           variant: "destructive",
         });
@@ -195,9 +205,12 @@ export function ControlBar() {
         return;
       }
       if (job.status === "error") {
+        const limitedMsg = /مقيّد|مشغول|rate limited|too many requests|429/i.test(String(job.message || job.error || ""));
         setError("errors.generationFailed", job.message || job.error);
         toast({
-          title: locale === "ar" ? "فشل تبديل الملابس" : "Garment swap failed",
+          title: limitedMsg
+            ? (locale === "ar" ? "⏳ الذكاء الاصطناعي مشغول مؤقتًا — أعد المحاولة بعد دقيقة" : "⏳ AI is busy right now — retry in a minute")
+            : (locale === "ar" ? "فشل تبديل الملابس" : "Garment swap failed"),
           description: job.message || job.error,
           variant: "destructive",
         });
@@ -223,6 +236,59 @@ export function ControlBar() {
         }))
       );
       pushStudioHistory(`Garment swap (boxes): ${mp.mappings.length} mapping(s)`);
+      /* تقرير الروابط (بلاغ 2026-11-17 «تم على امراة واحدة والثانية لم يتم»):
+       * ربط فشل الفحص على شخصه يتراجع عنه الأنبوب حمايةً للسلسلة — لكن
+       * الواجهة يجب أن تعلن ذلك صراحة بدل نتيجة ناقصة تبدو سليمة. */
+      const mappingReport = (r.mappingReport ?? jobResults[0]?.mappingReport) as
+        | Array<{ mappingNo: number; refImage: number; sourceIndex: number; applied: boolean; verified: boolean; lastReason: string }>
+        | undefined;
+      const failedMappings = (mappingReport ?? []).filter((m) => !m.applied);
+      /* تحذير النتائج الجزئية (بلاغ «ظهر 3 والرابع متوقف» 2026-11-18):
+       * فشل نتيجة/نتيجتين تحت تقييد المزوّد لا يسقط المهمة بعد الآن —
+       * الناجحة تُسلَّم مع إعلان واضح بعدد الفاشلة بدل صمت يبدو تعليقًا. */
+      const partialAr = (r as any).partialWarningAr ?? (jobResults[0] as any)?.partialWarningAr;
+      if (partialAr) {
+        toast({
+          title: locale === "ar" ? "⚠️ نتائج جزئية" : "⚠️ Partial results",
+          description: partialAr,
+          variant: "destructive",
+        });
+      }
+      /* ملاحظة الاتساق (بلاغ «واحدة فقط تطبق المطلوب» 2026-11-19): الخانات
+       * التي تعذّر توليدها بتنويع مستقل مُتحقَّق تُنسخ من نتيجة محقِّقة —
+       * نعلن ذلك بدل تقديمها كأنها تنويعات مستقلة. */
+      const copyNotes = jobResults
+        .map((item) => String(item?.consistencyFallback ?? ""))
+        .filter(Boolean);
+      if (copyNotes.length) {
+        toast({
+          title: locale === "ar" ? "ℹ️ لضمان تحقيق المطلوب على كل النتائج" : "ℹ️ To ensure the requirement on every result",
+          description: locale === "ar"
+            ? `${copyNotes.length} من ${jobResults.length} نتائج كررت نتيجة محقِّقة للمطلوب لأن تعذّر توليد تنويع مستقل مُتحقَّق منها.`
+            : `${copyNotes.length} of ${jobResults.length} results repeat a verified result because an independent verified variation could not be generated.`,
+        });
+      }
+      /* بوابة المتطلبات تعذر التحقق كليًا (فحص المزوّد عطّال) — إعلان صريح */
+      const unverifiedNote = (jobResults[0] as any)?.requirementsUnverified;
+      if (unverifiedNote) {
+        toast({
+          title: locale === "ar" ? "⚠️ تعذّر التحقق من المطلوب" : "⚠️ Could not verify the requirement",
+          description: String(unverifiedNote),
+          variant: "destructive",
+        });
+      }
+      if (failedMappings.length) {
+        const listAr = failedMappings
+          .map((m) => `المرجع ${m.refImage + 1} → شخص المصدر ${m.sourceIndex + 1}`)
+          .join("، ");
+        toast({
+          title: locale === "ar" ? "⚠️ بعض الروابط لم تُطبق في النتيجة" : "⚠️ Some mappings were not applied",
+          description: locale === "ar"
+            ? `لم يُطبَّق: ${listAr} — السبب: ${failedMappings[0]?.lastReason || "رفض فحص الجودة"}. أعد التوليد أو عدّل الربط ثم حاول مجددًا (بقية الروابط سليمة في النتيجة).`
+            : `Not applied: ${listAr} — reason: ${failedMappings[0]?.lastReason || "quality gate"}. Regenerate or adjust the mapping.`,
+          variant: "destructive",
+        });
+      }
       complete({
         modelUsed: r.method ?? "zai-edit-regional-garment",
         durationMs: Date.now() - startedAt,
@@ -424,8 +490,10 @@ export function ControlBar() {
 
 
   // Voice/Text Agent: takes natural language request and applies try-on
-  const handleVoiceAgent = useCallback(async () => {
-    if (!source || !voiceInput.trim()) return;
+  // يقبل نصًا صريحًا (يُمرر من زر «تحسين الطلب» بالنص المحسّن) — وإلا يقرأ الحقل كما كتبه المستخدم
+  const handleVoiceAgent = useCallback(async (request?: string) => {
+    const req = (request ?? voiceInput).trim();
+    if (!source || !req) return;
     setVoiceLoading(true);
     try {
       const res = await fetch("/api/tryon/voice-agent", {
@@ -433,7 +501,7 @@ export function ControlBar() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sourcePath: source.path,
-          request: voiceInput.trim(),
+          request: req,
           inputMode: "text",
         }),
       });
@@ -633,7 +701,16 @@ export function ControlBar() {
             className="flex-1 h-9 text-xs bg-black/40 border border-cyan-accent/30 rounded px-3 text-foreground placeholder:text-muted-foreground"
             disabled={voiceLoading}
           />
-          <Button size="sm" onClick={handleVoiceAgent} disabled={voiceLoading || !voiceInput.trim()} className="h-9 px-3 bg-cyan-accent text-black hover:bg-cyan-accent/90 shrink-0">
+          <EnhancePromptButton
+            value={voiceInput}
+            onEnhanced={setVoiceInput}
+            target="edit"
+            compact
+            disabled={voiceLoading}
+            onExecute={(t) => void handleVoiceAgent(t)}
+            title={locale === "ar" ? "محسّن الطلب — ضغطة واحدة: يفهم طلبك ويحلله ويعيد صياغته احترافيًا بالإنجليزية دون تغيير المطلوب أو الشخصيات أو الملامح، ويحفظ أي حديث مقتبس حرفيًا بلهجته — وبلا ضغط ينفّذ طلبك كما كتبته حرفيًا" : "Enhance request — rewrites your request professionally without changing it; without a click it runs exactly as you typed"}
+          />
+          <Button size="sm" onClick={() => void handleVoiceAgent()} disabled={voiceLoading || !voiceInput.trim()} className="h-9 px-3 bg-cyan-accent text-black hover:bg-cyan-accent/90 shrink-0">
             {voiceLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
             {locale === "ar" ? "نفّذ" : "Apply"}
           </Button>

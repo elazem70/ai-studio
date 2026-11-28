@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { Loader2, Send, Mic, Bot, User } from "lucide-react";
 import { EnhancePromptButton } from "@/components/shared/enhance-prompt-button";
 import { postWithHeadwearConfirm } from "@/lib/headwear-client";
+import { loadChatHistory, saveChatMessage } from "@/lib/chat-history";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 interface LI { path: string; url: string; width: number; height: number; name: string; }
@@ -16,25 +17,45 @@ export function ChatAgent({ image, onUpdate, compact, className }: P) {
   const [vs, setVS] = useState(false); const [il, setIL] = useState(false); const rr = useRef<any>(null); const sr = useRef<HTMLDivElement>(null);
   useEffect(() => { setVS(typeof window !== "undefined" && ("webkitSpeechRecognition" in window || "SpeechRecognition" in window)); }, []);
   useEffect(() => { if (sr.current) sr.current.scrollTop = sr.current.scrollHeight; }, [msgs]);
+
+  // استعادة تاريخ المحادثة من الخادم عند فتح الصفحة (إصلاح الاختفاء 2026-11-16)
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const h = await loadChatHistory("agent");
+      if (!alive || !h.length) return;
+      setMsgs((prev) => {
+        if (prev.length) return prev; // في المحلية محادثة أحدث
+        return h.map((m) => ({ role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant", content: m.text, ts: m.at }));
+      });
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  /** إضافة رسالة للواجهة + حفظها على الخادم (التعبئة المؤقتة «جارٍ» تُستثنى) */
+  const push = useCallback((m: CM, save = true) => {
+    setMsgs((prev) => [...prev, m]);
+    if (save) saveChatMessage("agent", { role: m.role, text: m.content });
+  }, []);
   const sv = useCallback(() => { if (!vs) return; const SR = (window as any).webkitSpeechRecognition || (window as any).SpeechRecognition; if (!SR) return; const r = new SR(); r.lang = isAr ? "ar-SA" : "en-US"; r.onstart = () => setIL(true); r.onresult = (e: any) => setInput(e.results[0][0].transcript); r.onend = () => setIL(false); r.onerror = () => setIL(false); rr.current = r; r.start(); }, [vs, isAr]);
   const send = useCallback(async (text: string) => {
-    if (!text.trim() || !image) return; setMsgs(m => [...m, { role: "user", content: text.trim(), ts: Date.now() }]); setInput(""); setBusy(true);
-    setMsgs(m => [...m, { role: "assistant", content: isAr ? "⏳ جارٍ..." : "⏳ Processing...", ts: Date.now() }]);
+    if (!text.trim() || !image) return; push({ role: "user", content: text.trim(), ts: Date.now() }); setInput(""); setBusy(true);
+    push({ role: "assistant", content: isAr ? "⏳ جارٍ..." : "⏳ Processing...", ts: Date.now() }, false);
     try {
       // غطاء الرأس: إن طلب الخادم تأكيدًا تُفتح النافذة داخل التطبيق ثم يُعاد الإرسال بالقرار
       const h = await postWithHeadwearConfirm("/api/images/agent-edit", { sourcePath: image.path, instruction: text.trim(), wholeImage: true });
-      if (!h) { setMsgs(m => [...m, { role: "assistant", content: isAr ? "ℹ️ أُلغيت العملية (سؤال غطاء الرأس)" : "Cancelled (head-cover question)", ts: Date.now() }]); return; }
+      if (!h) { push({ role: "assistant", content: isAr ? "ℹ️ أُلغيت العملية (سؤال غطاء الرأس)" : "Cancelled (head-cover question)", ts: Date.now() }); return; }
       const { r, d } = h;
-      if (!r.ok) { setMsgs(m => [...m, { role: "assistant", content: `❌ ${d.message ?? "error"}`, ts: Date.now() }]); return; }
-      if (d.url) { onUpdate({ path: d.path, url: d.url, width: d.width, height: d.height }); setMsgs(m => [...m, { role: "assistant", content: "✅ Done", ts: Date.now() }]); return; }
+      if (!r.ok) { push({ role: "assistant", content: `❌ ${d.message ?? "error"}`, ts: Date.now() }); return; }
+      if (d.url) { onUpdate({ path: d.path, url: d.url, width: d.width, height: d.height }); push({ role: "assistant", content: "✅ Done", ts: Date.now() }); return; }
       if (!d.taskId) return;
       for (let i = 0; i < 100; i++) { await new Promise(r => setTimeout(r, 3000)); const pr = await fetch(`/api/task/status?id=${d.taskId}`); let pd: any; try { pd = await pr.json(); } catch { continue; }
-        if (pd.status === "done" && pd.result) { const r2 = pd.result; onUpdate({ path: r2.path, url: r2.url, width: r2.width, height: r2.height }); setMsgs(m => [...m, { role: "assistant", content: "✅ Done", ts: Date.now() }]); setTimeout(() => document.getElementById("result-box")?.scrollIntoView({ behavior: "smooth", block: "center" }), 100); return; }
-        if (pd.status === "error") { setMsgs(m => [...m, { role: "assistant", content: `❌ ${pd.error ?? "error"}`, ts: Date.now() }]); return; } }
-      setMsgs(m => [...m, { role: "assistant", content: "❌ Timed out", ts: Date.now() }]);
-    } catch (e) { setMsgs(m => [...m, { role: "assistant", content: `❌ ${e instanceof Error ? e.message : ""}`, ts: Date.now() }]); }
+        if (pd.status === "done" && pd.result) { const r2 = pd.result; onUpdate({ path: r2.path, url: r2.url, width: r2.width, height: r2.height }); push({ role: "assistant", content: "✅ Done", ts: Date.now() }); setTimeout(() => document.getElementById("result-box")?.scrollIntoView({ behavior: "smooth", block: "center" }), 100); return; }
+        if (pd.status === "error") { push({ role: "assistant", content: `❌ ${pd.error ?? "error"}`, ts: Date.now() }); return; } }
+      push({ role: "assistant", content: "❌ Timed out", ts: Date.now() });
+    } catch (e) { push({ role: "assistant", content: `❌ ${e instanceof Error ? e.message : ""}`, ts: Date.now() }); }
     finally { setBusy(false); }
-  }, [image, onUpdate, isAr]);
+  }, [image, onUpdate, isAr, push]);
   if (!image) return (<Card className={cn("studio-panel border-panel-border", className)}><CardContent className={compact ? "py-3 text-center" : "py-6 text-center"}><Bot className="h-6 w-6 text-muted-foreground mx-auto mb-2" /><p className="text-xs text-muted-foreground">{isAr ? "ارفع صورة" : "Upload first"}</p></CardContent></Card>);
   return (
     <Card className={cn("studio-panel border-cyan-accent/30", className)}>

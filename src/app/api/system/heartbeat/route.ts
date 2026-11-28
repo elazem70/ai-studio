@@ -3,6 +3,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { spawn } from "child_process";
 import { PROJECT } from "@/lib/backup";
+import { latestSwapActivityMs } from "@/lib/garment-swap-jobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -66,7 +67,16 @@ export async function POST() {
     staleDetected = true;
     // Guard: never re-run if an automatic clean happened very recently
     const sinceClean = now - (prev.lastAutoCleanAt || 0);
-    if (sinceClean > RECENT_CLEAN_GUARD_MS) {
+    /* حماية عمل المالك (2026-11-18): خفوت نبض التبويب الخلفي ليس دليلًا
+     * قاطعًا على الانقطاع — Chrome يجمّد مؤقتات التبويبات المخفية (حتى
+     * ساعة)، وكان الاكتشاف يُطلق بروتوكول إنهاء الجلسة الذي يحذف كل
+     * uploads/results وسط مهمة تبديل جارية أو نتائج معروضة حديثًا.
+     * إن كان هناك نشاط تبديل خلال 30 دقيقة → مؤجّل بروتوكول الانهاء
+     * كليًا (نبضة جديدة ستقيم جلسة جديدة والتنظيف سيتم عند إنهاء
+     * صريح من المالك أو انقطاع حقيقي لاحق بلا نشاط تبديل). */
+    const swapAge = now - latestSwapActivityMs();
+    const swapRecently = latestSwapActivityMs() > 0 && swapAge < 30 * 60_000;
+    if (sinceClean > RECENT_CLEAN_GUARD_MS && !swapRecently) {
       try {
         const child = spawn("bun", ["scripts/end-session-protocol.ts", "disconnect"], {
           cwd: PROJECT,
@@ -85,8 +95,8 @@ export async function POST() {
   const next: SessionState = {
     active: true,
     lastBeat: now,
-    lastAutoCleanAt: prev.lastAutoCleanAt,
-    lastAutoCleanTrigger: prev.lastAutoCleanTrigger,
+    lastAutoCleanAt: protocolStarted ? now : prev.lastAutoCleanAt,
+    lastAutoCleanTrigger: protocolStarted ? "disconnect" : prev.lastAutoCleanTrigger,
   };
   try {
     await fs.mkdir(path.dirname(STATE_FILE), { recursive: true });

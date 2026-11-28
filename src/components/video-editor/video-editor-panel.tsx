@@ -2747,6 +2747,44 @@ const VD_METHODS = [
 const VD_SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4];
 const VD_RESOLUTIONS = ["480p", "720p", "1080p", "2K", "4K"];
 const VD_FORMATS = ["mp4", "webm", "mov", "avi", "mkv", "gif"];
+// ---- أسلوب إنتاج الفيديو (طلب المالك 2026-11-16) — «واقعي» = الأشخاص يظهرون كبشر حقيقيين ----
+const VD_PROD_STYLES = [
+  { v: "", ar: "تلقائي (يختار الذكاء)", en: "Auto" },
+  { v: "natural", ar: "طبيعي", en: "Natural" },
+  { v: "realistic", ar: "واقعي — أشخاص حقيقيون", en: "Realistic — real humans" },
+  { v: "cinematic", ar: "سينمائي", en: "Cinematic" },
+  { v: "documentary", ar: "وثائقي", en: "Documentary" },
+  { v: "dramatic", ar: "درامي", en: "Dramatic" },
+  { v: "anime", ar: "أنيمي", en: "Anime" },
+  { v: "3d", ar: "ثلاثي الأبعاد", en: "3D" },
+  { v: "fantasy", ar: "فانتازيا", en: "Fantasy" },
+  { v: "neon", ar: "نيون مستقبلي", en: "Neon" },
+  { v: "warm", ar: "دافئ", en: "Warm" },
+  { v: "bw", ar: "أبيض وأسود", en: "Black & White" },
+  { v: "commercial", ar: "إعلاني تجاري", en: "Commercial" },
+  { v: "dreamy", ar: "حالم ناعم", en: "Dreamy" },
+];
+const VD_CAMERA_MOVES = [
+  { v: "", ar: "تلقائية", en: "Auto" },
+  { v: "static", ar: "ثابتة", en: "Static" },
+  { v: "dolly-in", ar: "دفع أمامي", en: "Dolly-in" },
+  { v: "dolly-out", ar: "انسحاب للخلف", en: "Dolly-out" },
+  { v: "tracking", ar: "تتبع جانبي", en: "Tracking" },
+  { v: "orbit", ar: "دوران حول الشخص", en: "Orbit" },
+  { v: "aerial", ar: "جوي (درون)", en: "Aerial drone" },
+  { v: "handheld", ar: "يدوي واقعي", en: "Handheld" },
+  { v: "pan", ar: "بانوراما أفقية", en: "Pan" },
+];
+const VD_LIGHTING = [
+  { v: "", ar: "تلقائية", en: "Auto" },
+  { v: "natural-light", ar: "طبيعية", en: "Natural" },
+  { v: "golden-hour", ar: "الساعة الذهبية (الغروب)", en: "Golden hour" },
+  { v: "neon-light", ar: "نيون", en: "Neon" },
+  { v: "dramatic-light", ar: "درامية قوية", en: "Dramatic" },
+  { v: "soft-light", ar: "ناعمة", en: "Soft" },
+  { v: "studio", ar: "استوديو", en: "Studio" },
+  { v: "night", ar: "ليلية", en: "Night" },
+];
 const VD_VOICE_CHARS = [
   { v: "woman", ar: "امرأة", en: "Woman" },
   { v: "man", ar: "رجل", en: "Man" },
@@ -2806,6 +2844,10 @@ function SmartVideoGeneratorCard({ isAr }: { isAr: boolean }) {
   const [speed, setSpeed] = useState("1");
   const [resolution, setResolution] = useState("720p");
   const [format, setFormat] = useState("mp4");
+  // ---- أسلوب الإنتاج (واقعي = أشخاص حقيقيون) ----
+  const [prodStyle, setProdStyle] = useState("");
+  const [cameraMove, setCameraMove] = useState("");
+  const [lighting, setLighting] = useState("");
   const [showVoice, setShowVoice] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [voiceChar, setVoiceChar] = useState("woman");
@@ -2859,6 +2901,11 @@ function SmartVideoGeneratorCard({ isAr }: { isAr: boolean }) {
           speed: Number(speed),
           resolution: resolution.toLowerCase(),
           format,
+          production: {
+            style: prodStyle || undefined,
+            camera: cameraMove || undefined,
+            lighting: lighting || undefined,
+          },
           voice: {
             enabled: voiceEnabled,
             character: voiceChar,
@@ -2938,6 +2985,50 @@ function SmartVideoGeneratorCard({ isAr }: { isAr: boolean }) {
             <span className="text-[10px] font-bold text-cyan-accent">{isAr ? "خيارات الإنتاج" : "Render options"}</span>
             <span className="text-[9px] text-muted-foreground">{isAr ? "المدة من 5 ثوانٍ إلى 1 ساعة" : "Duration 5s → 1 hour"}</span>
           </div>
+
+          {/* ---- أسلوب إنتاج الفيديو (طلب المالك 2026-11-16): طبيعي / واقعي — أشخاص حقيقيون / سينمائي / وثائقي ... ---- */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="space-y-1">
+              <Label className="text-[10px] font-bold text-cyan-accent">{isAr ? "أسلوب الإنتاج" : "Production style"}</Label>
+              <select value={prodStyle} onChange={(e) => setProdStyle(e.target.value)}
+                className="w-full h-7 text-[10px] bg-black/40 border border-cyan-accent/40 rounded px-1 text-foreground">
+                {VD_PROD_STYLES.map((o) => (
+                  <option key={o.v} value={o.v}>{isAr ? o.ar : o.en}</option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-[10px] text-muted-foreground">{isAr ? "حركة الكاميرا" : "Camera move"}</Label>
+              <select value={cameraMove} onChange={(e) => setCameraMove(e.target.value)}
+                className="w-full h-7 text-[10px] bg-black/40 border border-cyan-accent/25 rounded px-1 text-foreground">
+                {VD_CAMERA_MOVES.map((o) => (
+                  <option key={o.v} value={o.v}>{isAr ? o.ar : o.en}</option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-[10px] text-muted-foreground">{isAr ? "الإضاءة والأجواء" : "Lighting & mood"}</Label>
+              <select value={lighting} onChange={(e) => setLighting(e.target.value)}
+                className="w-full h-7 text-[10px] bg-black/40 border border-cyan-accent/25 rounded px-1 text-foreground">
+                {VD_LIGHTING.map((o) => (
+                  <option key={o.v} value={o.v}>{isAr ? o.ar : o.en}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          {prodStyle === "realistic" ? (
+            <p className="text-[9px] text-emerald-400/90 leading-relaxed">
+              {isAr
+                ? "أسلوب «واقعي» مفعّل: سيظهر الأشخاص في الفيديو كأشخاص حقيقيين — بشرة وملامح طبيعية، حركة بشرية صادقة، بلا رسم أو مبالغة."
+                : "Realistic style active: people will appear as real humans — natural skin & features, true-to-life motion."}
+            </p>
+          ) : (
+            <p className="text-[9px] text-muted-foreground/70">
+              {isAr
+                ? "اختر أسلوب الإنتاج ليوجّه التوليد: واقعي للأشخاص الحقيقيين، سينمائي للجو الدرامي، أنيمي للرسوم…"
+                : "Pick a production style to steer the generation."}
+            </p>
+          )}
 
           <div className="space-y-1">
             <Label className="text-[10px] text-muted-foreground">{isAr ? "المدة" : "Duration"}</Label>

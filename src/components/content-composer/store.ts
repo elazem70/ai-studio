@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import type { UploadedImage } from "@/stores/image-store";
+import { saveChatMessage, clearChatHistory } from "@/lib/chat-history";
 
 /**
  * متجر لوحة «إضافة محتوى إلى الصورة» — وكيل الدمج الذكي v2 (متعدد).
@@ -243,12 +244,19 @@ export const useComposerStore = create<ComposerState>()(
             poses: s.poses.includes(id) ? s.poses.filter((p) => p !== id) : [...s.poses, id],
           })),
 
-        addMessage: (m) =>
+        addMessage: (m) => {
           set((s) => ({
             messages: [...s.messages, { ...m, id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: Date.now() }],
-          })),
+          }));
+          // حفظ الرسالة على الخادم فورًا — لا تختفي مع تحديث الصفحة (إصلاح 2026-11-16)
+          if (m.text) saveChatMessage("composer", m);
+        },
 
-        clearChat: () => set({ messages: [] }),
+        clearChat: () => {
+          set({ messages: [] });
+          // الحذف من الخادم أيضًا حتى لا تعود الرسائل القديمة بعد تحديث الصفحة
+          clearChatHistory("composer");
+        },
         setSize: (size) => set({ size }),
         setBusy: (busy) => set({ busy, ...(busy ? { progress: 2, phase: "understand" } : { phase: "", progress: 0, activeTaskId: null }) }),
         setPhase: (phase) => set({ phase }),

@@ -18,6 +18,7 @@ import {
 } from "@/lib/composer-engine";
 import { ensureTmp, synthMusic, packageVideo, extractPoster, probeVideo, runFfmpeg, type VideoStyle } from "@/lib/ffmpeg-tools";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,7 +41,7 @@ export const maxDuration = 300;
  *   durationSec?: 5|10
  *   fps?: 24|30
  *   format?: "mp4"|"webm"|"gif"
- *   style?: "cinematic"|"realistic"|"warm"|"bw"
+ *   style?: "cinematic"|"realistic"|"warm"|"bw"|"natural"|"documentary"|"neon"|"dreamy"|"cool"|"vintage"
  *   audio?: { native?, narration?: { enabled?, script?, lang?, voice?, speed? }, music? }
  *   lockFaces?: boolean       — افتراضي true
  *
@@ -88,7 +89,9 @@ export async function POST(req: NextRequest) {
   const durationSec: number = Number(body.durationSec) === 10 ? 10 : 5;
   const fps: number = Number(body.fps) === 24 ? 24 : 30;
   const format: "mp4" | "webm" | "gif" = ["mp4", "webm", "gif"].includes(body.format) ? body.format : "mp4";
-  const style: VideoStyle = (["cinematic", "realistic", "warm", "bw"] as const).includes(body.style) ? body.style : "cinematic";
+  const style: VideoStyle = (["cinematic", "realistic", "warm", "bw", "natural", "documentary", "neon", "dreamy", "cool", "vintage"] as const).includes(body.style)
+    ? body.style
+    : "cinematic";
   const lockFaces: boolean = body.lockFaces !== false;
   const audio = {
     native: !!body.audio?.native,
@@ -151,11 +154,15 @@ export async function POST(req: NextRequest) {
       }
 
       // خطة الفيديو: حركة كاميرا + نص التعليق الصوتي
-      let videoPrompt = `${plan.prompt}. Cinematic single continuous shot, smooth camera motion, subjects moving naturally.`;
+      // (واقعي = الأشخاص يظهرون كبشر حقيقيين — طلب المالك 2026-11-16)
+      const realisticClause =
+        style === "realistic"
+          ? " Photorealistic live-action footage: people appear as REAL humans with natural skin texture, genuine facial features and true human anatomy — no cartoon, CGI or plastic look."
+          : "";
+      let videoPrompt = `${plan.prompt}.${realisticClause} Cinematic single continuous shot, smooth camera motion, subjects moving naturally.`;
       let narrationScript = audio.narration.script;
       try {
-        const Z = (await import("z-ai-web-dev-sdk")).default;
-        const zai = await Z.create();
+        const zai = await getGatewayZai();
         updateTask(taskId, { progress: 20, phase: "analyze", meta: { stage: "video-plan" } });
         const cr = await zai.chat.completions.create({
           messages: [
@@ -217,8 +224,7 @@ export async function POST(req: NextRequest) {
       } else {
         // فيديو نصي — توليد إطار أساس ثم تحريكه (اتساق أعلى بين الإطارات)
         updateTask(taskId, { progress: 30, phase: "apply", meta: { stage: "scene-t2i" } });
-        const Z = (await import("z-ai-web-dev-sdk")).default;
-        const zai = await Z.create();
+        const zai = await getGatewayZai();
         const gen = await zai.images.generations.create({ prompt: plan.prompt, size: plan.size as never });
         const b64 = gen?.data?.[0]?.base64;
         if (!b64) throw new Error("تعذر توليد صورة المشهد الأساس");
@@ -231,8 +237,7 @@ export async function POST(req: NextRequest) {
 
       // ---------- 4) توليد الفيديو من المشهد ----------
       updateTask(taskId, { progress: 50, phase: "apply", meta: { stage: "video-task", backend: "cogvideox" } });
-      const Z = (await import("z-ai-web-dev-sdk")).default;
-      const zai = await Z.create();
+      const zai = await getGatewayZai();
 
       let createRes: any = null;
       const attempts: any[] = [

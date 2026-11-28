@@ -89,6 +89,19 @@ model LogEntry {
   @@index([category])
 }
 
+/// سجل محادثة الوكيل الذكي — يُحفظ على الخادم حتى لا تختفي الرسائل مع
+/// تحديث الصفحة أو تغيّر عنوان المعاينة أو إعادة تشغيل الخدمة (إصلاح 2026-11-16).
+model ChatMessage {
+  id        String   @id @default(cuid())
+  surface   String   // composer | agent
+  role      String   // user | agent | assistant
+  text      String
+  detail    String?
+  createdAt DateTime @default(now())
+
+  @@index([surface, createdAt])
+}
+
 // ============================================================
 // AUTH & SUBSCRIPTION SYSTEM
 // ============================================================

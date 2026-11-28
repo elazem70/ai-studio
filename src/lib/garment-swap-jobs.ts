@@ -62,6 +62,23 @@ export function getSwapJob(id: string): SwapJob | undefined {
   return jobs.get(id);
 }
 
+/**
+ * أحدث نشاط مهمة تبديل (بدء/تحديث/إنهاء) بالملي ثانية، 0 إن لا شيء.
+ * يستخدمه كاشف الانقطاع (heartbeat) كي لا يُطلق بروتوكول إنهاء الجلسة
+ * المدمّر للوسائط أثناء مهمة جارية أو منتهية حديثًا — خفوت نبض التبويب
+ * الخلفي (Chrome يجمّد مؤقتات التبويبات المخفية) كان يُفهم خطأً انقطاعًا
+ * ويحذف نتائج المستخدم وسط التبديل (بلاغ «فشل تبديل الملابس» 2026-11-18:
+ * نتائج مهمة كاملة حُذفت بعد 24 دقيقة من تسليمها). تنظيف الجلسة يظل
+ * مؤجلًا 30 دقيقة عن آخر نشاط تبديل بدل حذف عملٍ قيد العرض.
+ */
+export function latestSwapActivityMs(): number {
+  let latest = 0;
+  for (const j of jobs.values()) {
+    if (j.updatedAt > latest) latest = j.updatedAt;
+  }
+  return latest;
+}
+
 export function updateSwapStage(id: string, stage: string, labelAr: string, labelEn: string, percent: number): void {
   const j = jobs.get(id);
   if (!j || j.status !== "running") return;

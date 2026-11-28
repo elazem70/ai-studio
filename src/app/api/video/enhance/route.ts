@@ -9,6 +9,7 @@ import { logEvent } from "@/lib/logger";
 import { createTask, updateTask } from "@/lib/task-store";
 import { prepareForUpload } from "@/lib/video-utils";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -198,8 +199,7 @@ export async function POST(req: NextRequest) {
 
     let aiWorked = false;
     try {
-      const Z = await import("z-ai-web-dev-sdk");
-      const zai = await Z.default.create();
+      const zai = await getGatewayZai();
 
       const hasEnhanceApi =
         zai &&

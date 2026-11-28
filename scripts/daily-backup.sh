@@ -82,13 +82,18 @@ gh_release_backup() {
   # هل الإصدار موجود اليوم ومعه الأصول كاملة؟ (تجنب إعادة الرفع عند إعادة التشغيل)
   EXISTING="$(curl -s "${H[@]}" "$API/repos/$REPO/releases/tags/$TAG")"
   if echo "$EXISTING" | python3 -c "import sys,json; d=json.load(sys.stdin); a=d.get('assets',[]); sys.exit(0 if (d.get('tag_name') and {x['name'] for x in a} >= {'AI-Studio-git-backup-latest.bundle','AI-Studio-source-backup-'+d['tag_name'][7:]+'.tar.gz'}) else 1)" 2>/dev/null; then
+    # بلاغ المالك 2026-11-16 (مع الصورة): الاحتياطية بـprerelease=false كانت
+    # تسرق موضع «Latest» في الصفحة الرئيسية فيظهر اسم النسخة الاحتياطية بدل
+    # رقم الإصدار — نضمن هنا أن كل احتياطية موجودة pre-release.
+    REL_ID="$(echo "$EXISTING" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null)"
+    [ -n "$REL_ID" ] && curl -s "${H[@]}" -X PATCH "$API/repos/$REPO/releases/$REL_ID" -d '{"prerelease":true}' >/dev/null
     log "gh release unchanged — skip ($TAG assets=2)"
     return 0
   fi
 
   REL_ID="$(echo "$EXISTING" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null)"
   if [ -z "$REL_ID" ]; then
-    RESP="$(curl -s "${H[@]}" -X POST "$API/repos/$REPO/releases" -d "{\"tag_name\":\"$TAG\",\"target_commitish\":\"main\",\"name\":\"نسخة احتياطية يومية — $DATE\",\"body\":\"نسخة احتياطية تلقائية يومية (bundle + أرشيف المصدر بلا أسرار/وسائط).\",\"draft\":false,\"prerelease\":false}")"
+    RESP="$(curl -s "${H[@]}" -X POST "$API/repos/$REPO/releases" -d "{\"tag_name\":\"$TAG\",\"target_commitish\":\"main\",\"name\":\"نسخة احتياطية يومية — $DATE\",\"body\":\"نسخة احتياطية تلقائية يومية (bundle + أرشيف المصدر بلا أسرار/وسائط).\",\"draft\":false,\"prerelease\":true}")"
     REL_ID="$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null)"
     [ -z "$REL_ID" ] && { log "gh release FAILED: create $(echo "$RESP" | head -c 120)"; return 1; }
   fi

@@ -12,12 +12,34 @@ export async function resolveFilePath(input: string): Promise<string> {
   // "data/" حتى لا يصبح البحث data/data/uploads داخل جذور البيانات.
   const raw = input.startsWith("/") ? input.slice(1) : input;
   const rel = raw === "data" || raw.startsWith("data/") ? raw.slice(5) : raw;
+  /* شبكة الإنقاذ من مرآة var (بلاغ المالك 2026-11-16 «فشل تحميل الملابس»:
+   * مهمة تبديل فشلت بـ "File not found: data/uploads/mwj8r4fn-…jpg" بينما
+   * الملف نفسه موجود كاملًا في مرآة الحارس var/uploads (نسخة git الدورية).
+   * ملفات جلسة قديمة حذفها تنظيف/جلسة جديدة وتبقى مرجعياتها في حالة
+   * الصفحة → كان الفشل نهائيًا. الآن: آخر مرشح هو مرآة var، وعند العثور
+   * فيه نُعيد الملف إلى جذر data القانوني (شفاء ذاتي) فتُكمل الجلسة نفسها
+   * بلا إعادة رفع، وكل القراءات التالية مباشرة من data. */
+  const mirrorPath = path.join("/home/z/my-project/var", rel);
   for (const c of [
     path.join("/home/z/my-project/.next/standalone/data", rel),
     path.join("/home/z/my-project/data", rel),
     path.join(process.cwd(), "data", rel),
+    mirrorPath,
   ]) {
-    try { await fs.access(c); return c; } catch {}
+    try {
+      await fs.access(c);
+      // شفاء ذاتي: الملف في المرآة فقط → انسخه لمكانه القانوني في data
+      if (c === mirrorPath) {
+        try {
+          const canonical = path.join("/home/z/my-project/data", rel);
+          await fs.mkdir(path.dirname(canonical), { recursive: true });
+          await fs.copyFile(mirrorPath, canonical);
+          console.log(`[resolve-file-path] self-healed from mirror: ${rel}`);
+          return canonical;
+        } catch { /* النسخ فشل — المرآة نفسها صالحة للقراءة */ }
+      }
+      return c;
+    } catch {}
   }
   throw new Error("File not found: " + input);
 }

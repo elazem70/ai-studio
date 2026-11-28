@@ -7,6 +7,7 @@ import { createTask, updateTask } from "@/lib/task-store";
 import { resolveFilePath, dataRootSync } from "@/lib/security/resolve-file-path";
 import { detectHeadwearFile, needsHeadwearAsk, buildHeadwearClause, headwearConfirmResponse } from "@/lib/headwear";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai, isSustainedThrottle } from "@/lib/ai-gateway";
 const DATA_ROOT = dataRootSync();
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,8 +35,14 @@ export async function POST(req: NextRequest) {
   const taskId = createTask("Agent Edit");
   (async () => {
     try {
+      /* إجهاض فوري عند حصة مستنفدة (2026-11-16) — نفس نمط garment-swap:
+       * رسالة واضحة في ثوانٍ بدل سلوم طويلة بلا جدوى ثم فشل. */
+      if (isSustainedThrottle()) {
+        updateTask(taskId, { status: "error", error: "حصة الذكاء الاصطناعي مستنفدة مؤقتًا لدى المزوّد — جرّب بعد بضع دقائق عند تجدد الحصة (التقييد مؤقت ويخفّ تلقائيًا)." });
+        return;
+      }
       updateTask(taskId, { status: "processing", progress: 10 });
-      const Z = await import("z-ai-web-dev-sdk"); const zai = await Z.default.create();
+      const zai = await getGatewayZai();
       const m = await sharp(body.sourcePath).metadata(); const sW = m.width ?? 768, sH = m.height ?? 1024;
       const b64 = (await fs.readFile(body.sourcePath)).toString("base64");
       const ext = path.extname(body.sourcePath).toLowerCase(); const mime = ext === ".png" ? "image/png" : "image/jpeg";

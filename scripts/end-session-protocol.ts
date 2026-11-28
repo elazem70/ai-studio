@@ -71,6 +71,17 @@ async function main() {
   }
 
   // STEP 1 — media clean (no images/videos in any copy)
+  /* سياسة محدّثة (2026-11-18 بلاغ «نتائج تُحذف وحدها وسط العمل»):
+   * الحذف الكامل للوسائط مخصص للإنهاء الصريح من المالك (end-session
+   * من الواجهة). أما "disconnect" فهو استنتاج من خفوت نبض تبويب
+   * خلفي — Chrome يجمّد مؤقتات التبويبات المخفية حتى ساعة فيولّد
+   * إيجابيات كاذبة، وقد حذف البروتوكول نتائج مهمة كاملة سُلّمت
+   * فعلًا للمالك. في وضع disconnect: نسخ احتياطية + نظافة فقط،
+   * والوسائط تبقى للمالك (تنظيفها عند إنهاء صريح أو حقيقة). */
+  if (trigger === "disconnect") {
+    (result.steps as any)["media-clean"] = { skipped: true, reason: "disconnect trigger — media preserved for owner" };
+    log("media-clean: SKIPPED (disconnect trigger — media preserved for owner)");
+  } else
   try {
     const clean = await cleanSessionMedia(false);
     (result.steps as any)["media-clean"] = clean;

@@ -58,10 +58,16 @@ const PHASE_LABELS: Record<string, string> = {
 };
 
 const STYLE_OPTIONS = [
+  { value: "realistic", label: "واقعي — أشخاص حقيقيون" },
+  { value: "natural", label: "طبيعي" },
   { value: "cinematic", label: "سينمائي" },
-  { value: "realistic", label: "واقعي" },
+  { value: "documentary", label: "وثائقي" },
   { value: "warm", label: "دافئ" },
   { value: "bw", label: "أبيض وأسود" },
+  { value: "neon", label: "نيون مستقبلي" },
+  { value: "dreamy", label: "حالم ناعم" },
+  { value: "cool", label: "بارد" },
+  { value: "vintage", label: "كلاسيكي قديم" },
 ];
 
 const SIZE_OPTIONS = [
@@ -102,7 +108,7 @@ export function AiVideoGeneratorCard({ isAr }: { isAr: boolean }) {
   const [videoSize, setVideoSize] = useState("1280x720");
   const [fps, setFps] = useState<24 | 30>(30);
   const [format, setFormat] = useState<"mp4" | "webm" | "gif">("mp4");
-  const [style, setStyle] = useState("cinematic");
+  const [style, setStyle] = useState("realistic"); // الافتراضي: واقعي — أشخاص حقيقيون (طلب المالك)
   const [nativeAudio, setNativeAudio] = useState(false);
   const [narrationOn, setNarrationOn] = useState(false);
   const [narrationScript, setNarrationScript] = useState("");
@@ -448,7 +454,7 @@ export function AiVideoGeneratorCard({ isAr }: { isAr: boolean }) {
             </Select>
           </div>
           <div className="space-y-0.5">
-            <span className="text-[9px] text-muted-foreground">{t("طريقة العرض", "Style")}</span>
+            <span className="text-[9px] text-muted-foreground">{t("أسلوب الإنتاج", "Production style")}</span>
             <Select value={style} onValueChange={setStyle}>
               <SelectTrigger className="h-7 text-[10px]"><SelectValue /></SelectTrigger>
               <SelectContent>

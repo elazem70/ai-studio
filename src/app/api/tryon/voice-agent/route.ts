@@ -4,6 +4,7 @@ import path from "path";
 import sharp from "sharp";
 import { logEvent } from "@/lib/logger";
 import { resolveFilePath, dataRootSync } from "@/lib/security/resolve-file-path";
+import { getGatewayZai } from "@/lib/ai-gateway";
 const DATA_ROOT = dataRootSync();
 
 export const runtime = "nodejs";
@@ -50,8 +51,7 @@ export async function POST(req: NextRequest) {
   const inputMode = body.inputMode ?? "text";
 
   try {
-    const ZAIModule = await import("z-ai-web-dev-sdk");
-    const zai = await ZAIModule.default.create();
+    const zai = await getGatewayZai();
 
     // === STEP 1: Use AI chat to translate the user's request into a
     //              detailed garment description for the image-edit API ===

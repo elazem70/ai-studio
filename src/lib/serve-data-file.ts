@@ -69,6 +69,26 @@ async function readFromRoots(kind: "uploads" | "results", safeName: string): Pro
       if ((e as { code?: string })?.code !== "ENOENT") throw e;
     }
   }
+  /* شبكة الإنقاذ من مرآة الحارس var (بلاغ «فشل تحميل الملابس» 2026-11-16):
+   * جلسة قديمة تعرض صورًا حذفها تنظيف data بينما النسخة كاملة في
+   * var/uploads — كانت ترجع 404 فتظهر مصغّرات مكسورة. عند العثور في
+   * المرآة نُعيد الملف لجذر data القانوني (شفاء ذاتي) ونخدمه منه. */
+  const mirrorTarget = path.resolve(path.join("/home/z/my-project/var", kind, safeName));
+  const mirrorRoot = path.resolve(path.join("/home/z/my-project/var", kind));
+  if (mirrorTarget.startsWith(mirrorRoot + path.sep)) {
+    try {
+      const buf = await fs.readFile(mirrorTarget);
+      try {
+        const canonical = path.resolve(path.join(await resolveDataRoot(), kind, safeName));
+        await fs.mkdir(path.dirname(canonical), { recursive: true });
+        await fs.copyFile(mirrorTarget, canonical);
+        console.log(`[serve-data-file] self-healed from mirror: ${kind}/${safeName}`);
+      } catch { /* النسخ فشل — نخدم من المرآة مباشرة */ }
+      return buf;
+    } catch (e: unknown) {
+      if ((e as { code?: string })?.code !== "ENOENT") throw e;
+    }
+  }
   return null;
 }
 

@@ -9,6 +9,7 @@ import { Mic, MicOff, Send, Volume2, Loader2, Trash2, Brain, Eye, Wand2, CheckCi
 import { useComposerStore, POSE_OPTIONS, type ComposerPhase } from "./store";
 import { EnhancePromptButton } from "@/components/shared/enhance-prompt-button";
 import { postWithHeadwearConfirm } from "@/lib/headwear-client";
+import { loadChatHistory } from "@/lib/chat-history";
 
 const PHASES: { key: Exclude<ComposerPhase, "">; label: string; icon: typeof Brain }[] = [
   { key: "understand", label: "الفهم", icon: Eye },
@@ -62,6 +63,28 @@ export function ComposerChat() {
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, busy, phase]);
+
+  // استعادة تاريخ المحادثة من الخادم عند فتح الصفحة — فقط إن كان المخزن
+  // المحلي فارغًا (رسالة الترحيب فقط) حتى لا نمسح محادثة أحدث محفوظة محليًا
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const server = await loadChatHistory("composer");
+      if (!alive || !server.length) return;
+      const cur = useComposerStore.getState().messages;
+      if (cur.length > 1) return; // المحلية أحدث — لا تلمسها
+      const restored = server.map((m) => ({
+        id: `h-${m.id}`,
+        role: (m.role === "user" ? "user" : "agent") as "user" | "agent",
+        text: m.text,
+        at: m.at,
+        detail: m.detail,
+      }));
+      const welcome = cur.find((m) => m.id === "welcome");
+      useComposerStore.setState({ messages: welcome ? [welcome, ...restored] : restored });
+    })();
+    return () => { alive = false; };
+  }, []);
 
   // ---------- إرسال الطلب للوكيل ----------
   const send = useCallback(

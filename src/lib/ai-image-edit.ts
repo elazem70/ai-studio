@@ -1,4 +1,5 @@
 import { promises as fs } from "fs";
+import { getGatewayZai } from "@/lib/ai-gateway";
 import path from "path";
 import sharp from "sharp";
 
@@ -229,8 +230,7 @@ export async function aiEditFrameLocked(
     ...(opts.extraImages ?? []),
   ];
 
-  const ZAIModule = await import("z-ai-web-dev-sdk");
-  const zai = await ZAIModule.default.create();
+  const zai = await getGatewayZai();
   const res = await (zai.images.generations.edit as (o: unknown) => Promise<{
     data?: Array<{ base64?: string }>;
   }>)({ prompt: opts.prompt, images, size: canvas });

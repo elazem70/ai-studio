@@ -18,6 +18,7 @@ import { exec } from "child_process";
 import { promisify } from "util";
 import { logEvent } from "@/lib/logger";
 import { CHAT_KNOWLEDGE_BASE } from "@/lib/agents/chat-knowledge";
+import { getGatewayZai } from "@/lib/ai-gateway";
 import { externalLLMChat, isExternalLLMAvailable } from "../ai/providers/external-llm";
 
 const execAsync = promisify(exec);
@@ -982,8 +983,7 @@ export async function runChatAssistant(
 
   if (!isExternalLLMAvailable()) {
     try {
-      const ZAI = (await import("z-ai-web-dev-sdk")).default;
-      const zai = await ZAI.create();
+      const zai = await getGatewayZai();
       const res = await zai.chat.completions.create({
         messages: [
           {

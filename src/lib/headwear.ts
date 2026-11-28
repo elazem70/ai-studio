@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import { readForDetect } from "./detect-image";
+import { getGatewayZai, isSustainedThrottle } from "./ai-gateway";
 
 /**
  * headwear.ts — كشف غطاء الرأس وقاعدة السؤال داخل التطبيق (طلب المالك
@@ -21,32 +22,24 @@ import { readForDetect } from "./detect-image";
  * لكل مسار ملف (TTL 30 دقيقة) حتى لا يتكرر كلفة الاستدعاء على نفس الصورة.
  */
 
-export type HeadwearCheck = { has: boolean; type: string };
+export type HeadwearCheck = {
+  has: boolean;
+  type: string;
+  /** تعذر الفحص الآلي (خنق/انقطاع استُنفدت محاولاته) — الإصلاح الجذري
+   *  2026-11-16 (بلاغ المالك المتكرر «الرسالة تختفي»): بدل الفشل الصامت
+   *  failed-open الذي يُسقط السؤال نهائيًا، نعلم النداء بأن الفحص لم يتم
+   *  فيظل السؤال يظهر دائمًا بصيغة شرطية. */
+  uncertain?: boolean;
+};
 
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const CACHE_MAX = 400;
 const cache = new Map<string, { at: number; value: HeadwearCheck }>();
 
-let _zaiClient: any = null;
+/** عميل VLM عبر البوابة المركزية (توافقية + تهدئة 429 مشتركة + شفاء مصادقة
+ *  داخل ai-gateway — لا نكرر منطق الشفاء هنا بعد الآن). */
 async function getZai(): Promise<any> {
-  if (_zaiClient) return _zaiClient;
-  const mod = await import("z-ai-web-dev-sdk");
-  const ZAI = (mod as any).default ?? mod;
-  _zaiClient = await ZAI.create();
-  return _zaiClient;
-}
-
-/* AUTH SELF-HEAL — نفس نمط garment-swap (إصلاح 2026-11-11): عميلة أُنشئت
- * داخل نافذة تدوير /etc/.z-ai-config تبقى بلا توكن وتفشل بـ 401 للأبد.
- * عند أي خطأ مصادقة نُسقطها وننشئ واحدة جديدة (قراءة config حديثة). */
-async function refreshZaiClient(reason: string): Promise<void> {
-  console.warn(`[headwear] refreshing AI client — ${reason}`);
-  _zaiClient = null;
-  try { await getZai(); } catch { /* يظهر عند النداء التالي */ }
-}
-function isAuthError(e: unknown): boolean {
-  const msg = String((e as Error)?.message ?? e ?? "");
-  return /status "?["']?40[13]|missing X-Token|X-Token header|unauthorized|config(uration)? file not found/i.test(msg);
+  return getGatewayZai();
 }
 
 function cacheGet(key: string): HeadwearCheck | null {
@@ -94,8 +87,10 @@ function checkPrompt(plural: boolean): string {
  */
 // الأداء (بلاغ «المعالجة بطيئة جدًا» 2026-11-16): السلم كان ٥ درجات (~5.5 د)
 // — عند خنق المزوّد ينتظر السؤال دقائق قبل الظهور بينما التوليد نفسه سيُخنق
-// بعده أصلًا. الآن ٣ درجات (~2 د): ينجو من خنق عابر ولا يعطّل المستخدم.
-const HW_RETRY_WAITS = [20_000, 40_000, 60_000];
+// بعده أصلًا. البوابة المركزية (ai-gateway) تتكفل الآن بالخنق داخليًا بتهدئة
+// مشتركة قصيرة، فأصبح هذا السلم احتياطًا أخيرًا فقط: درجتان (~12ث) ثم
+// uncertain=true فتظهر الرسالة فورًا بصيغة شرطية بدل انتظار دقائق.
+const HW_RETRY_WAITS = [3_000, 5_000];
 const RETRYABLE = /429|too many requests|rate.?limit|timeout|etimedout|econnreset|network|socket hang up|fetch failed/i;
 
 async function checkDataUrl(dataUrl: string, plural: boolean, cacheKey?: string): Promise<HeadwearCheck> {
@@ -142,14 +137,13 @@ async function checkDataUrl(dataUrl: string, plural: boolean, cacheKey?: string)
     } catch (e) {
       lastErr = e;
       const msg = String((e as Error)?.message ?? e ?? "");
-      // خطأ مصادقة (نافذة تدوير توكن المنصة) → إسقاط العميلة المخزّنة وإنشاء
-      // واحدة جديدة ثم إعادة نفس الدرجة دون استهلاك سلم 429 (بحد 2 مرات)
-      if (authRetries < 2 && isAuthError(e)) {
-        authRetries++;
-        await refreshZaiClient(`detection: ${msg.slice(0, 140)}`);
-        await new Promise((r) => setTimeout(r, 3000));
-        attempt--; // إعادة نفس الدرجة
-        continue;
+      /* تحت خنق مطوّل (حصة مستنفدة — قاطع دارة البوابة مسلّح) أي انتظار
+       * عديم الجدوى: النافذة تتجدد بالوقت لا بالمحاولات — نرد uncertain
+       * فورًا بدل حرق 3+5ث × كل كشف × كل ربط (بلاغ «فشل وتأخير»
+       * 2026-11-16: مرحلة الكشف وحدها كانت تحرق دقائق قبل فشل المهمة). */
+      if (isSustainedThrottle()) {
+        console.warn(`[headwear] sustained throttle — skipping detection retries`);
+        break;
       }
       // 429/انقطاع → إعادة محاولة قبل الفشل الآمن؛ أخطاء أخرى → فشل فوري
       if (attempt < HW_RETRY_WAITS.length && RETRYABLE.test(msg)) {
@@ -160,9 +154,14 @@ async function checkDataUrl(dataUrl: string, plural: boolean, cacheKey?: string)
       break;
     }
   }
-  // استُنفدت المحاولات → الكشف فشل → لا نحجب الخدمة ولا نسأل (سلوك آمن افتراضي)
-  console.warn(`[headwear] detection failed-open after retries: ${String((lastErr as Error)?.message ?? lastErr ?? "").slice(0, 140)}`);
-  return { has: false, type: "" };
+  /* الإصلاح الجذري 2026-11-16 (بلاغ المالك المتكرر «رسالة نزع غطاء الرأس
+   * تختفي»): استُنفدت المحاولات (خنق 429 مطوّل/انقطاع) — كان الرد
+   * has=false بصمت فيختفي السؤال نهائيًا ثم يبدأ التوليد وحده. الآن
+   * نرد uncertain=true: النداءات التي تعتمد على needsHeadwearAsk تُظهر
+   * السؤال بصيغة شرطية («إن كان المصدر عليه غطاء…») — الرسالة لا تختفي
+   * أبدًا مهما تعطل الكشف. لا نخزّنها في الكاش (النتيجة ليست يقينية). */
+  console.warn(`[headwear] detection UNCERTAIN after retries: ${String((lastErr as Error)?.message ?? lastErr ?? "").slice(0, 140)}`);
+  return { has: false, type: "", uncertain: true };
 }
 
 /**
@@ -224,8 +223,14 @@ export async function detectHeadwearPerson(
  * - خدمة توليدية من صورة واحدة (تحويل ستايل/عمر): السؤال إذا المصدر له غطاء.
  */
 export function needsHeadwearAsk(source: HeadwearCheck, reference?: HeadwearCheck): boolean {
+  /* الرسالة لا تختفي أبدًا (إصلاح 2026-11-16): تعذّر فحص المصدر = نسأل
+   * أيضًا (صيغة شرطية) — ما لم يكن المرجع مؤكد الغطاء (لن يُمسّ الرأس). */
+  if (source.uncertain) {
+    if (!reference) return true;
+    return !reference.has || reference.uncertain === true;
+  }
   if (!source.has) return false;
-  if (reference) return !reference.has;
+  if (reference) return !reference.has || reference.uncertain === true;
   return true;
 }
 
@@ -278,15 +283,28 @@ export const HEADWEAR_QUESTION = {
       : `The source photo has a head cover${srcType ? ` (${srcType})` : ""} — keep the head cover in the result?`,
 };
 
-/** رد needsConfirmation الموحّد لكل الخدمات. */
+/** رد needsConfirmation الموحّد لكل الخدمات.
+ *  إصلاح 2026-11-16: حالة «تعذّر الفحص الآلي» تعيد السؤال بصيغة شرطية
+ *  بدل إسقاطه — رسالة غطاء الرأس تظهر دائمًا (طلب المالك الصريح). */
 export function headwearConfirmResponse(source: HeadwearCheck, reference?: HeadwearCheck) {
+  const uncertain = !!source.uncertain;
+  const ar = uncertain
+    ? `لم نتمكن من فحص صورة المصدر آليًا لحظة الطلب${reference ? " والمرجع بلا غطاء رأس" : ""}. إن كانت صورة المصدر عليها غطاء رأس (حجاب/كاب/شماغ…)، هل تريد الاحتفاظ به في النتيجة؟ — «نعم» يُبقيه كما هو، و«لا» يزيله ويُظهر الشعر الطبيعي إن وُجد.`
+    : HEADWEAR_QUESTION.ar(source.type, !!reference, reference?.type ?? "");
+  const en = uncertain
+    ? `We could not automatically check the source photo${reference ? " (reference has no head cover)" : ""}. If the source has a head cover (hijab/cap/scarf…), keep it in the result? — Yes keeps it as-is, No removes it and reveals natural hair if present.`
+    : HEADWEAR_QUESTION.en(source.type, !!reference, reference?.type ?? "");
   return {
     ok: false,
     needsConfirmation: true,
+    uncertain,
+    /** وسم الخدمة — الواجهة تعرض منتقي لون الشعر لخدمة تبديل الملابس فقط
+     *  (طلب المالك 2026-11-18). */
+    service: "garment-swap",
     sourceHeadwear: source,
     referenceHeadwear: reference ?? null,
-    questionAr: HEADWEAR_QUESTION.ar(source.type, !!reference, reference?.type ?? ""),
-    questionEn: HEADWEAR_QUESTION.en(source.type, !!reference, reference?.type ?? ""),
+    questionAr: ar,
+    questionEn: en,
   };
 }
 
@@ -297,6 +315,9 @@ export function headwearConfirmResponse(source: HeadwearCheck, reference?: Headw
  * ========================================================================== */
 
 export type HeadwearPairAsk = {
+  /** فهرس الشخص في المصدر (المربع = الفهرس + 1) — يربط قائمة لون الشعر
+   *  بالمربع الصحيح (طلب المالك 2026-11-18). */
+  sourceIndex: number;
   srcType: string;
   refType: string;
   /** تسمية موقع الشخص في المصدر — "" لصورة الشخص الواحد. */
@@ -305,6 +326,8 @@ export type HeadwearPairAsk = {
   /** تسمية المرجع المربوط (صورة المرجع الأولى/الثانية…) — "" إن كان مرجعًا واحدًا. */
   refLabelAr: string;
   refLabelEn: string;
+  /** تعذّر فحص غطاء رأس المصدر آليًا — السؤال يظهر بصيغة شرطية (2026-11-16). */
+  srcUncertain?: boolean;
 };
 
 function pairListAr(pairs: HeadwearPairAsk[]): string {
@@ -312,6 +335,8 @@ function pairListAr(pairs: HeadwearPairAsk[]): string {
     .map((p) => {
       const who = p.srcLabelAr || "صورة المصدر";
       const ref = p.refLabelAr ? ` — ${p.refLabelAr}` : "";
+      if (p.srcUncertain)
+        return `${who} ربما يرتدي غطاء رأس (تعذّر فحصه آليًا)${ref}`;
       return `${who} يرتدي غطاء رأس${p.srcType ? ` (${p.srcType})` : ""}${ref}`;
     })
     .join("؛ ");
@@ -321,6 +346,8 @@ function pairListEn(pairs: HeadwearPairAsk[]): string {
     .map((p) => {
       const who = p.srcLabelEn || "the source photo";
       const ref = p.refLabelEn ? ` (ref: ${p.refLabelEn})` : "";
+      if (p.srcUncertain)
+        return `${who} may wear a head cover (auto-check unavailable)${ref}`;
       return `${who} wears a head cover${p.srcType ? ` (${p.srcType})` : ""}${ref}`;
     })
     .join("; ");
@@ -328,11 +355,18 @@ function pairListEn(pairs: HeadwearPairAsk[]): string {
 
 /** رد needsConfirmation لحالة أزواج متعددة (تبديل الملابس متعدد الأشخاص/المراجع). */
 export function headwearPairsConfirmResponse(pairs: HeadwearPairAsk[]) {
-  const ar = `رصدنا غطاء رأس مرتبطًا بمرجع بلا غطاء: ${pairListAr(pairs)} — هل تريد الاحتفاظ بغطاء الرأس في النتيجة؟`;
-  const en = `Head cover(s) mapped to bare-headed reference(s): ${pairListEn(pairs)} — keep the head cover in the result?`;
+  const anyUncertain = pairs.some((p) => p.srcUncertain);
+  const ar = anyUncertain
+    ? `رصدنا ربطًا قد يمسّ منطقة رأس شخص مغطّى بمرجع بلا غطاء: ${pairListAr(pairs)} — إن كان الغطاء فعلًا على رأسه، هل تريد الاحتفاظ به في النتيجة؟`
+    : `رصدنا غطاء رأس مرتبطًا بمرجع بلا غطاء: ${pairListAr(pairs)} — هل تريد الاحتفاظ بغطاء الرأس في النتيجة؟`;
+  const en = anyUncertain
+    ? `A mapping may touch the head area of a possibly covered person: ${pairListEn(pairs)} — if it is indeed covered, keep the head cover in the result?`
+    : `Head cover(s) mapped to bare-headed reference(s): ${pairListEn(pairs)} — keep the head cover in the result?`;
   return {
     ok: false,
     needsConfirmation: true,
+    uncertain: anyUncertain,
+    service: "garment-swap",
     pairs,
     sourceHeadwear: { has: true, type: pairs[0]?.srcType ?? "" },
     referenceHeadwear: { has: false, type: pairs[0]?.refType ?? "" },

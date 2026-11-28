@@ -6,6 +6,7 @@ import { resolveFilePath, resolveDataRoot } from "@/lib/security/resolve-file-pa
 import { aiEditFrameLocked } from "@/lib/ai-image-edit";
 import { trackUsage } from "@/lib/usage";
 import { detectHeadwearFile, needsHeadwearAsk, headwearConfirmResponse, buildHeadwearClause } from "@/lib/headwear";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -164,8 +165,7 @@ export async function POST(req: NextRequest) {
   const preset = AGE_PRESETS[ageKey];
 
   try {
-    const ZAI = await import("z-ai-web-dev-sdk");
-    const zai = await ZAI.default.create();
+    const zai = await getGatewayZai();
 
     const sb = await fs.readFile(p);
     const m = await sharp(sb).metadata();

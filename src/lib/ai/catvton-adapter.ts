@@ -119,9 +119,13 @@ export class CatVTONAdapter implements ModelAdapter {
       ["qualityCheck", 99, "progress.qualityCheck"],
       ["finalizing", 100, "progress.finalizing"],
     ];
+    // PERF (2026-11-16): 120ms → 40ms per stage. These sleeps only pace the
+    // progress UI; 11 × 120ms = 1.32s of pure waiting per generation. 40ms
+    // still renders every stage label in the UI (events are queued, not
+    // dropped) while cutting ~0.9s of dead time.
     for (const [stage, percent, labelKey] of stages) {
       request.onProgress?.({ stage, percent, labelKey });
-      await SLEEP_MS(120);
+      await SLEEP_MS(40);
       if (request.signal?.aborted) {
         return { success: false, errorKey: "errors.cancelled", errorMessage: "aborted" };
       }

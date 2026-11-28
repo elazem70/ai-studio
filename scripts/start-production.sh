@@ -154,6 +154,10 @@ if [ "$STALE" = "1" ]; then
   # bun exists in the Z.ai sandbox but NOT in Codespaces (javascript-node
   # devcontainer). `npx next build` + `node server.js` are the universal
   # path — the standalone server runs identically under node.
+  # قفل البناء العالق من إعادة تدوير الصندوق كان يفشل البناء هنا (بلاغ
+  # حارس الاتصال 2026-11-17: Unable to acquire lock at .next/lock) — لا
+  # بنيان آخر يجري الآن (السكربت لم يشغّل السيرفر بعد)، فإزالته آمنة.
+  rm -f .next/lock
   if command -v bun >/dev/null 2>&1; then
     # حد ذاكرة الكومة — بلا هذا القيد يُقتل البناء OOM على صندوق 4GB
     NODE_OPTIONS="--max-old-space-size=1792" bun run build || { restore_pkgs; exit 1; }

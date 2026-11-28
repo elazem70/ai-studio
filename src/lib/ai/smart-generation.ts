@@ -25,6 +25,7 @@
  */
 
 import { callLLM, getConfiguredProviders, type LLMProvider } from "@/lib/ai/free-llm";
+import { getGatewayZai } from "@/lib/ai-gateway";
 import { execFile } from "child_process";
 import { generateImageBase64 } from "@/lib/ai/pollinations";
 import { logEvent } from "@/lib/logger";
@@ -40,6 +41,98 @@ const RESULTS_ROOT = path.resolve(process.cwd(), "data/results");
 
 export type GenerationKind = "image" | "video";
 export type AspectRatio = "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+
+// ============================================================
+// خيارات إنتاج الفيديو (طلب المالك 2026-11-16): أسلوب الإنتاج +
+// حركة الكاميرا + الإضاءة — تُمرَّر للتفكير وتُلحق بالبرومبت ضمانًا.
+// «واقعي» = الأشخاص يظهرون كبشر حقيقيين (طلب المالك الصريح).
+// ============================================================
+
+export type VideoProductionStyle =
+  | "natural"        // طبيعي
+  | "realistic"      // واقعي — أشخاص حقيقيون
+  | "cinematic"      // سينمائي
+  | "documentary"    // وثائقي
+  | "dramatic"       // درامي
+  | "anime"          // أنيمي
+  | "3d"             // ثلاثي الأبعاد
+  | "fantasy"        // فانتازيا
+  | "neon"           // نيون مستقبلي
+  | "warm"           // دافئ
+  | "bw"             // أبيض وأسود
+  | "commercial"     // إعلاني
+  | "dreamy";        // حالم ناعم
+
+export type VideoCameraMove =
+  | "auto" | "static" | "dolly-in" | "dolly-out" | "tracking"
+  | "orbit" | "aerial" | "handheld" | "pan";
+
+export type VideoLighting =
+  | "auto" | "natural-light" | "golden-hour" | "neon-light"
+  | "dramatic-light" | "soft-light" | "studio" | "night";
+
+export interface VideoProductionOptions {
+  style?: VideoProductionStyle;
+  camera?: VideoCameraMove;
+  lighting?: VideoLighting;
+}
+
+/** وسوم احترافية إنجليزية تُلحق بالبرومبت ضمانًا حتى لو تجاهلها نموذج التفكير */
+export const PROD_STYLE_TAGS: Record<VideoProductionStyle, string> = {
+  natural: "natural organic look, true-to-life colors, unstyled everyday feel, lifelike textures",
+  realistic: "photorealistic live-action footage, REAL HUMANS with natural skin texture, pores and imperfections, genuine facial features, true human proportions and anatomy, shot on a real cinema camera, indistinguishable from real-life video",
+  cinematic: "cinematic film look, filmic color grading, shallow depth of field, anamorphic 35mm lens, dramatic professional framing",
+  documentary: "documentary style, handheld realism, natural light, candid framing, muted true-to-life colors",
+  dramatic: "high-contrast dramatic look, deep shadows, bold rim lighting, intense emotional mood",
+  anime: "anime style, cel-shaded 2D animation, vivid colors, expressive characters, Japanese animation aesthetic",
+  "3d": "3D rendered animation look, polished CGI, soft global illumination, glossy materials",
+  fantasy: "epic fantasy style, magical atmosphere, rich saturated colors, otherworldly scenery, volumetric light",
+  neon: "futuristic neon style, cyberpunk city glow, magenta and cyan rim light, reflective wet surfaces, night atmosphere",
+  warm: "warm golden palette, soft amber tones, cozy inviting mood",
+  bw: "black and white, classic monochrome film look, high tonal contrast, timeless",
+  commercial: "polished commercial advertising look, clean bright lighting, crisp product-grade detail, premium feel",
+  dreamy: "dreamy soft look, pastel palette, gentle glow bloom, ethereal hazy atmosphere",
+};
+
+export const PROD_CAMERA_TAGS: Record<VideoCameraMove, string> = {
+  auto: "",
+  static: "locked static camera on a tripod, steady framing, no camera movement",
+  "dolly-in": "slow dolly-in camera movement, gradually pushing toward the subject",
+  "dolly-out": "slow dolly-out camera movement, gradually pulling back to reveal the scene",
+  tracking: "smooth lateral tracking shot following the subject",
+  orbit: "smooth orbital camera movement circling around the subject",
+  aerial: "sweeping aerial drone shot, high elevated perspective",
+  handheld: "subtle handheld camera movement, organic lifelike sway",
+  pan: "smooth horizontal panning shot across the scene",
+};
+
+export const PROD_LIGHTING_TAGS: Record<VideoLighting, string> = {
+  auto: "",
+  "natural-light": "natural daylight lighting",
+  "golden-hour": "golden hour sunset lighting, warm rim light, long soft shadows",
+  "neon-light": "neon lighting, colorful practical lights, glowing signs",
+  "dramatic-light": "dramatic low-key lighting, strong contrast, chiaroscuro",
+  "soft-light": "soft diffused lighting, gentle shadows, flattering wraparound light",
+  studio: "clean studio lighting, controlled key and fill lights, seamless backdrop",
+  night: "night scene lighting, moonlight and practical lights, deep blue ambience",
+};
+
+/**
+ * يبني كتلة وسوم الإنتاج من الخيارات المختارة (تتجاهل "auto" والقيم الفارغة)
+ * وتقوّي البرومبت السلبي لأسلوب «واقعي» حتى لا يظهر البشر رسومًا أو بلاستيكية.
+ */
+export function productionTagBlock(p?: VideoProductionOptions): { positive: string; negative: string } {
+  if (!p) return { positive: "", negative: "" };
+  const parts: string[] = [];
+  if (p.style && p.style in PROD_STYLE_TAGS) parts.push(PROD_STYLE_TAGS[p.style]);
+  if (p.camera && p.camera in PROD_CAMERA_TAGS && PROD_CAMERA_TAGS[p.camera]) parts.push(PROD_CAMERA_TAGS[p.camera]);
+  if (p.lighting && p.lighting in PROD_LIGHTING_TAGS && PROD_LIGHTING_TAGS[p.lighting]) parts.push(PROD_LIGHTING_TAGS[p.lighting]);
+  const negative =
+    p.style === "realistic"
+      ? "cartoon, anime, cgi, 3d render, illustration, plastic skin, doll-like faces, waxy skin, distorted anatomy, extra limbs"
+      : "";
+  return { positive: parts.join(", "), negative };
+}
 
 export interface SmartAnalysis {
   /** What the model understood from the request (Arabic, for the UI) */
@@ -146,6 +239,18 @@ function extractJson(text: string): Record<string, unknown> | null {
 
 const ASPECTS: AspectRatio[] = ["1:1", "16:9", "9:16", "4:3", "3:4"];
 
+/** Bounded LRU for analyzeRequest results (PERF cache — see analyzeRequest). */
+const ANALYSIS_CACHE = new Map<string, SmartAnalysis>();
+const ANALYSIS_CACHE_MAX = 60;
+function analysisCachePut(key: string, value: SmartAnalysis): void {
+  if (ANALYSIS_CACHE.has(key)) ANALYSIS_CACHE.delete(key);
+  ANALYSIS_CACHE.set(key, value);
+  if (ANALYSIS_CACHE.size > ANALYSIS_CACHE_MAX) {
+    const oldest = ANALYSIS_CACHE.keys().next().value;
+    if (oldest !== undefined) ANALYSIS_CACHE.delete(oldest);
+  }
+}
+
 /**
  * READ + ANALYZE + THINK — turns any user request into a professional
  * generation plan. Never throws: on any failure it returns a honest
@@ -154,21 +259,42 @@ const ASPECTS: AspectRatio[] = ["1:1", "16:9", "9:16", "4:3", "3:4"];
 export async function analyzeRequest(
   userPrompt: string,
   kind: GenerationKind,
-  aspectHint?: AspectRatio
+  aspectHint?: AspectRatio,
+  production?: VideoProductionOptions
 ): Promise<SmartAnalysis> {
+  // PERF CACHE (2026-11-16): the READ→ANALYZE→THINK LLM step costs 3-10s.
+  // Re-running the SAME request (user retries, tweaks seed, duplicate
+  // submit, post-processing re-reads the prompt) must not pay that again —
+  // the analysis is deterministic input → cache by exact request identity.
+  // Quality is IDENTICAL (same plan reused, not a cheaper plan). Bounded
+  // LRU (60) keeps memory negligible on the 3GB box.
+  const cacheKey = JSON.stringify([userPrompt, kind, aspectHint ?? "", production ?? null]);
+  const cached = ANALYSIS_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const tags = productionTagBlock(production);
   const fallback: SmartAnalysis = {
     understanding: userPrompt.slice(0, 200),
     analysis: kind === "video" ? "طلب فيديو — تحويل مباشر بدون تفكير إضافي." : "طلب صورة — تحويل مباشر بدون تفكير إضافي.",
     reasoning: "تعذّر تشغيل خطوة التفكير، تم استخدام الطلب كما هو.",
-    enhancedPrompt: userPrompt,
-    negativePrompt: "worst quality, low quality, blurry, watermark, text artifacts",
-    style: "photorealistic",
+    enhancedPrompt: tags.positive ? `${userPrompt}. Production style: ${tags.positive}.` : userPrompt,
+    negativePrompt: tags.negative
+      ? `worst quality, low quality, blurry, watermark, text artifacts, ${tags.negative}`
+      : "worst quality, low quality, blurry, watermark, text artifacts",
+    style: production?.style || "photorealistic",
     aspectRatio: aspectHint ?? "1:1",
     provider: "none",
   };
 
   const prefer = await pickSmartestProvider();
   try {
+    const prodPrefs =
+      production && (production.style || production.camera || production.lighting)
+        ? `USER PRODUCTION PREFERENCES (apply them STRICTLY — they override your own style choice):\n` +
+          (production.style ? `STYLE: ${production.style} (${PROD_STYLE_TAGS[production.style]})\n` : "") +
+          (production.camera && production.camera !== "auto" ? `CAMERA MOVEMENT: ${production.camera} (${PROD_CAMERA_TAGS[production.camera]})\n` : "") +
+          (production.lighting && production.lighting !== "auto" ? `LIGHTING: ${production.lighting} (${PROD_LIGHTING_TAGS[production.lighting]})\n` : "")
+        : "";
     const res = await callLLM(
       [
         { role: "system", content: ANALYSIS_SYSTEM_PROMPT },
@@ -176,6 +302,7 @@ export async function analyzeRequest(
           role: "user",
           content: `KIND: ${kind === "video" ? "VIDEO (short single-shot clip)" : "IMAGE"}\n` +
             (aspectHint ? `USER ASPECT PREFERENCE: ${aspectHint} (respect it)\n` : "") +
+            prodPrefs +
             `REQUEST:\n${userPrompt.trim()}`,
         },
       ],
@@ -183,20 +310,30 @@ export async function analyzeRequest(
     );
 
     const json = extractJson(res.text);
-    if (!json) return { ...fallback, provider: res.provider };
+    if (!json) {
+      const fb = { ...fallback, provider: res.provider };
+      analysisCachePut(cacheKey, fb);
+      return fb;
+    }
 
     const enhancedPrompt = String(json.enhancedPrompt || "").trim() || fallback.enhancedPrompt;
     const rawAspect = String(json.aspectRatio || "") as AspectRatio;
-    return {
+    const base = kind === "video" ? `${enhancedPrompt} (single continuous shot, smooth natural motion)` : enhancedPrompt;
+    const result: SmartAnalysis = {
       understanding: String(json.understanding || fallback.understanding).slice(0, 400),
       analysis: String(json.analysis || fallback.analysis).slice(0, 500),
       reasoning: String(json.reasoning || fallback.reasoning).slice(0, 400),
-      enhancedPrompt: kind === "video" ? `${enhancedPrompt} (single continuous shot, smooth natural motion)` : enhancedPrompt,
-      negativePrompt: String(json.negativePrompt || fallback.negativePrompt).slice(0, 300),
-      style: String(json.style || fallback.style).slice(0, 40),
+      // ضمان أسلوب الإنتاج: تُلحق الوسوم دائمًا حتى لو اختصرها نموذج التفكير
+      enhancedPrompt: tags.positive ? `${base}. Production style: ${tags.positive}.` : base,
+      negativePrompt: tags.negative
+        ? `${String(json.negativePrompt || fallback.negativePrompt).slice(0, 240)}, ${tags.negative}`.slice(0, 300)
+        : String(json.negativePrompt || fallback.negativePrompt).slice(0, 300),
+      style: production?.style || String(json.style || fallback.style).slice(0, 40),
       aspectRatio: ASPECTS.includes(rawAspect) ? rawAspect : (aspectHint ?? "1:1"),
       provider: res.provider,
     };
+    analysisCachePut(cacheKey, result);
+    return result;
   } catch (e) {
     console.warn("[smart-generation] analysis failed:", e instanceof Error ? e.message : e);
     return fallback;
@@ -213,8 +350,7 @@ async function critiqueImage(
   enhancedPrompt: string
 ): Promise<{ score: number; note: string; fix: string }> {
   try {
-    const ZAIModule = await import("z-ai-web-dev-sdk");
-    const zai = await (ZAIModule.default).create();
+    const zai = await getSharedZaiClient();
     const response = await zai.chat.completions.createVision({
       messages: [
         {
@@ -292,6 +428,8 @@ export interface VideoRenderOptions {
   /** Output container: "mp4" | "webm" | "mov" | "avi" | "mkv" | "gif" */
   format?: string;
   voice?: VideoVoiceOptions;
+  /** أسلوب الإنتاج + حركة الكاميرا + الإضاءة (طلب المالك 2026-11-16) */
+  production?: VideoProductionOptions;
 }
 
 export interface SmartVideoJob {
@@ -374,6 +512,27 @@ function is429(e: unknown): boolean {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * PERF: one shared z-ai client per process (2026-11-16).
+ * The SDK's create() does env/transport setup on EVERY call — five call
+ * sites here each paid that cost per generation step. The client is
+ * stateless for our usage, so caching it shaves ~0.1-0.3s off every
+ * image/video generation step without changing behavior.
+ */
+type ZaiClient = {
+  images: { generations: Record<string, (o: unknown) => Promise<unknown>> };
+  video: { generations: Record<string, (o: unknown) => Promise<unknown>> };
+  chat: { completions: Record<string, (o: unknown) => Promise<any>> };
+  async: { result: { query: (taskId: string) => Promise<unknown> } };
+};
+type ZaiGlobal = { __smartGenZaiClient?: Promise<ZaiClient> };
+const zg = globalThis as unknown as ZaiGlobal;
+export function getSharedZaiClient(): Promise<ZaiClient> {
+  /* 2026-11-16: عبر البوابة المركزية — عميل واحد + توافقية وتهدئة 429
+   * مشتركة مع كل الخدمات (كانت هنا نسخة مستقلة تُغذّي عاصفة الخنق). */
+  return getGatewayZai() as unknown as Promise<ZaiClient>;
+}
+
 async function createVideoTask(prompt: string): Promise<{ taskId: string; backend: string }> {
   const zhipu = await zhipuApiKey();
   if (zhipu) {
@@ -396,8 +555,7 @@ async function createVideoTask(prompt: string): Promise<{ taskId: string; backen
   // z-ai internal gateway — it rate-limits video creates (429), so retry
   // patiently with backoff inside the background job (the client is polling,
   // nobody is waiting on this request).
-  const ZAIModule = await import("z-ai-web-dev-sdk");
-  const zai = await (ZAIModule.default).create();
+  const zai = await getSharedZaiClient();
   const DELAYS = [0, 12_000, 25_000, 45_000];
   for (let attempt = 0; attempt < DELAYS.length; attempt++) {
     if (DELAYS[attempt]) await sleep(DELAYS[attempt]);
@@ -445,8 +603,7 @@ async function queryVideoTask(taskId: string, backend: string): Promise<{
     };
   }
 
-  const ZAIModule = await import("z-ai-web-dev-sdk");
-  const zai = await (ZAIModule.default).create();
+  const zai = await getSharedZaiClient();
   const q = (await zai.async.result.query(taskId)) as {
     task_status?: string;
     video_result?: Array<{ url?: string; cover_image_url?: string }>;
@@ -552,8 +709,7 @@ async function generateTTSWav(text: string, voice: string, speed: number): Promi
   for (let attempt = 0; attempt < DELAYS.length; attempt++) {
     if (DELAYS[attempt]) await sleep(DELAYS[attempt]);
     try {
-      const ZAIModule = await import("z-ai-web-dev-sdk");
-      const zai = await (ZAIModule.default).create();
+      const zai = await getSharedZaiClient();
       const res = await (zai as any).audio.tts.create({
         input: text.slice(0, 1000),
         voice,
@@ -732,7 +888,18 @@ export async function startSmartVideoJob(opts: {
   aspectRatio?: AspectRatio;
 } & VideoRenderOptions): Promise<SmartVideoJob> {
   const jobId = `vid-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  // أسلوب الإنتاج: تحقق صارم من القيم المسموحة (بقية القيم تُسقط بصمت)
+  const prodKeys = <K extends Record<string, unknown>>(map: K, v: unknown): keyof K | undefined =>
+    v && Object.keys(map).includes(String(v)) ? (String(v) as keyof K) : undefined;
+  const production: VideoProductionOptions | undefined = opts.production
+    ? {
+        style: prodKeys(PROD_STYLE_TAGS, opts.production.style) as VideoProductionStyle | undefined,
+        camera: prodKeys(PROD_CAMERA_TAGS, opts.production.camera) as VideoCameraMove | undefined,
+        lighting: prodKeys(PROD_LIGHTING_TAGS, opts.production.lighting) as VideoLighting | undefined,
+      }
+    : undefined;
   const renderOptions: VideoRenderOptions = {
+    production,
     durationSec: clampNumber(opts.durationSec, 5, 3600, 5),
     displayMethod: ("normal|loop|pingpong".includes(String(opts.displayMethod)) && opts.displayMethod) || "normal",
     speed: [0.25, 0.5, 0.75, 1, 1.5, 2, 4].includes(Number(opts.speed)) ? Number(opts.speed) : 1,
@@ -766,8 +933,8 @@ export async function startSmartVideoJob(opts: {
 
   void (async () => {
     try {
-      // [1-3] READ → ANALYZE → THINK
-      job.analysis = await analyzeRequest(opts.prompt, "video", opts.aspectRatio);
+      // [1-3] READ → ANALYZE → THINK (مع خيارات الإنتاج: الأسلوب/الكاميرا/الإضاءة)
+      job.analysis = await analyzeRequest(opts.prompt, "video", opts.aspectRatio, production);
 
       // [4] GENERATE — CogVideoX-3 (Zhipu public API or built-in gateway)
       setStage(job, "generating");
@@ -819,7 +986,9 @@ export async function pollSmartVideoJob(jobId: string): Promise<SmartVideoJob | 
   // Throttle gateway queries: the client polls every ~4s, but the backend
   // (z-ai gateway / Zhipu) only needs (and allows) far fewer queries.
   // Answer intermediate polls from the cached job state instead.
-  const GATEWAY_MIN_INTERVAL = 8000;
+  // PERF (2026-11-16): 8s → 6s — completion is noticed ~2s sooner on
+  // average; poll errors/429s are tolerated downstream so this is safe.
+  const GATEWAY_MIN_INTERVAL = 6000;
   if (job.status === "generating" && job.taskId) {
     const since = Date.now() - (job.lastGatewayQueryAt ?? 0);
     if (since < GATEWAY_MIN_INTERVAL) {
@@ -898,8 +1067,7 @@ async function generateImageOnce(opts: {
 }): Promise<{ dataUrl: string; engine: string }> {
   // --- z-ai CogView (primary) ---
   try {
-    const ZAIModule = await import("z-ai-web-dev-sdk");
-    const zai = await (ZAIModule.default).create();
+    const zai = await getSharedZaiClient();
     const fullPrompt = opts.negative
       ? `${opts.prompt}\n\nAVOID: ${opts.negative}`
       : opts.prompt;

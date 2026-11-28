@@ -6,7 +6,6 @@ import { useImageStore, type UploadedImage } from "@/stores/image-store";
 import { useUIStore, type GarmentSourceTab, type TargetKey } from "@/stores/ui-store";
 import { useModeStore } from "@/stores/mode-store";
 import { useTryOnStore } from "@/stores/tryon-store";
-import { postWithHeadwearConfirm } from "@/lib/headwear-client";
 import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -1782,19 +1781,21 @@ function GarmentSwapFromRef({
     // وضع غير متزامن + استقصاء (نفس تدفق شريط التحكم): المهمة تعمل في
     // الخلفية فلا يقتلها مهلة الوكيل، والتقدم يظهر حيًا أثناء العمل.
     try {
-      // غطاء الرأس: إن طلب الخادم تأكيدًا تفتح النافذة داخل التطبيق وتُعاد
-      // الإرسال مع القرار (نعم = يبقى الغطاء، لا = يُزال ويظهر الشعر).
-      const hw = await postWithHeadwearConfirm("/api/images/garment-swap", {
+      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا سؤال
+      // غطاء الرأس ولا بوابات — الخط القديم هو المرجع المعتمد.
+      const r = await fetch("/api/images/garment-swap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           // الصورة المفعّلة بالدائرة هي من يُبدَّل عليها الملابس:
           // النتيجة عند تفعيل دائرة النتيجة، وإلا صورة المصدر
           sourcePath: resultActive && result ? result.url : (source!.path || source!.url),
           garmentPath: reference.path || reference.url,
           mappings,
           async: true,
+        }),
       });
-      if (!hw) return; // أُلغيت العملية عند سؤال غطاء الرأس
-      const r = hw.r;
-      const d = hw.d;
+      const d = await r.json().catch(() => ({}));
       if (!r.ok || !d?.jobId) {
         // 429 انشغال = المهمة السابقة لا تزال تعمل في الخلفية — هذا ليس فشلًا
         // (كان يظهر «فشل تبديل الملابس» والعملية مستمرة فعلًا وتُسلم نتائجها)

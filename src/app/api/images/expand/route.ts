@@ -9,6 +9,7 @@ import { pickAiCanvasSize } from "@/lib/ai-image-edit";
 import { buildPaddedBase, featherEdges, buildFeatheredCenter } from "@/lib/expand-utils";
 import { tryAcquireProcessingLock, releaseProcessingLock, getProcessingStatus } from "@/lib/processing-lock";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -151,8 +152,7 @@ YOUR JOB:
 DO NOT: keep any mirrored/ghost content, blur the image, add new people or objects, change the person's identity/face/clothing, distort body proportions, or add any text.
 RESULT: one seamless, uniformly sharp photograph where nobody can tell where the original frame was.`;
 
-    const ZAIModule = await import("z-ai-web-dev-sdk");
-    const zai = await ZAIModule.default.create();
+    const zai = await getGatewayZai();
 
     const runAiOnce = async (): Promise<Buffer> => {
       const editResponse = await (zai.images.generations.edit as (o: unknown) => Promise<{
@@ -167,9 +167,12 @@ RESULT: one seamless, uniformly sharp photograph where nobody can tell where the
       const aiBuffer = Buffer.from(imageBase64, "base64");
 
       // Inverse stretch back to the exact target canvas.
+      // PERF: compressionLevel 1 — PNG is lossless at ANY level, this only
+      // cuts deflate time on the big intermediate canvas (feeds the next
+      // sharp step, never saved to disk directly).
       let out = await sharp(aiBuffer)
         .resize(targetW, targetH, { fit: "fill", kernel: "lanczos3" })
-        .png()
+        .png({ compressionLevel: 1 })
         .toBuffer();
 
       // Tone-match the AI canvas to the original inside the center region.
@@ -322,7 +325,8 @@ async function toneMatch(
     // Skip if the shift is negligible (< 1.5 mean levels).
     const maxShift = Math.max(Math.abs(b[0]), Math.abs(b[1]), Math.abs(b[2]));
     if (maxShift < 1.5) return aiBuf;
-    return sharp(aiBuf).linear(a, b).png().toBuffer();
+    // PERF: lossless PNG at compressionLevel 1 — intermediate only.
+    return sharp(aiBuf).linear(a, b).png({ compressionLevel: 1 }).toBuffer();
   } catch {
     return aiBuf;
   }
@@ -387,7 +391,7 @@ async function seamBlend(
     const maxShift = Math.max(Math.abs(b[0]), Math.abs(b[1]), Math.abs(b[2]));
     if (maxShift < 1.5) return aiBuf;
 
-    const shifted = await sharp(aiBuf).linear([1, 1, 1], b).png().toBuffer();
+    const shifted = await sharp(aiBuf).linear([1, 1, 1], b).png({ compressionLevel: 1 }).toBuffer();
     // Mask: white ring around the original rect (outer rect expanded by
     // 2×band minus the original rect), feathered; everything far away
     // stays untouched to avoid creating a reverse step deeper out.
@@ -408,7 +412,7 @@ async function seamBlend(
     const maskGray = await sharp(Buffer.from(svg)).blur(blur).greyscale().raw().toBuffer();
     const shiftedFrame = await sharp(shifted)
       .joinChannel(maskGray, { raw: { width: targetW, height: targetH, channels: 1 } })
-      .png()
+      .png({ compressionLevel: 1 })
       .toBuffer();
     return sharp(aiBuf)
       .composite([{ input: shiftedFrame, left: 0, top: 0, blend: "over" as const }])

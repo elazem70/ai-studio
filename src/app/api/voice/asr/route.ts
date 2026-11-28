@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { logEvent } from "@/lib/logger";
 import { trackUsage } from "@/lib/usage";
+import { getGatewayZai } from "@/lib/ai-gateway";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,8 +24,7 @@ export async function POST(req: NextRequest) {
     if (approx <= 0) return NextResponse.json({ error: "Empty audio" }, { status: 400 });
     if (approx > MAX_BYTES) return NextResponse.json({ error: "Audio too large (max 20MB)" }, { status: 413 });
 
-    const Z = (await import("z-ai-web-dev-sdk")).default;
-    const zai = await Z.create();
+    const zai = await getGatewayZai();
     const response = await zai.audio.asr.create({ file_base64: raw });
     const text = (response?.text ?? "").toString().trim();
     if (!text) return NextResponse.json({ error: "لم يتم التعرف على أي كلام — أعد التسجيل" }, { status: 422 });
