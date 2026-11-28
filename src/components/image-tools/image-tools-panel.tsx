@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { HAIR_COLORS } from "@/lib/hair-colors";
 import { ZoomIn, ZoomOut, Palette, Wand2, Maximize, Loader2, Sparkles, Box, Brush, Pencil, Grid3x3, Layers, Sun, Droplet, Expand, UploadCloud, RotateCw, Trash2, Undo2, Redo2, X, Crop, FlipHorizontal, FlipVertical, Focus, CloudFog, Sliders, Eraser, Stamp, ImageIcon, Scissors, Save, Download, ExternalLink, Users, ArrowRight, Clock, Zap, CheckCircle2 } from "lucide-react";
 import { TargetSelector } from "@/components/shared/target-selector";
 import { SaveButton } from "@/components/shared/save-button";
@@ -307,6 +308,9 @@ export function ImageToolsPanel() {
   const [bgColor, setBgColor] = useState("#1a1a2e");
   const [bgCat, setBgCat] = useState("nature");
   const [bgName, setBgName] = useState("forest");
+  // نزع غطاء الرأس + لون الشعر (أداتان مستقلتان — طلب المالك 2026-11-28)
+  const [hwHairColor, setHwHairColor] = useState("natural"); // لون الشعر عند النزع
+  const [hairColorId, setHairColorId] = useState("black");   // لون الشعر المستقل
   const [cropLeft, setCropLeft] = useState(0);
   const [cropTop, setCropTop] = useState(0);
   const [cropW, setCropW] = useState(300);
@@ -508,6 +512,30 @@ export function ImageToolsPanel() {
   const handleFilter = async () => { if (!image) return; setBusy("filter"); try { const r = await fetch("/api/images/filters", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourcePath: image.path, filter: filterType }) }); const d = await r.json(); if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم تطبيق الفلتر" : "Filtered" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
   const handleRemoveBg = async () => { if (!image) return; setBusy("rm-bg"); try { const h = await postWithHeadwearConfirm("/api/images/remove-background", { sourcePath: image.path, backgroundColor: rmBgColor }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم إزالة الخلفية" : "BG Removed" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
   const handleRemoveObj = async (desc?: string) => { if (!image) return; setBusy("rm-obj"); try { const h = await postWithHeadwearConfirm("/api/images/remove-object", { sourcePath: image.path, objectDescription: (desc ?? rmObjDesc) || "an unwanted object" }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم إزالة الكائن" : "Object Removed" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
+
+  // نزع غطاء الرأس + لون الشعر (أداتان مستقلتان — طلب المالك 2026-11-28):
+  // مهمة async عبر /api/images/headwear-hair + استقصاء /api/task/status
+  const runHeadwearHair = async (action: "remove-headwear" | "hair-color", colorId?: string) => {
+    if (!image) return;
+    setBusy(action);
+    try {
+      const r0 = await fetch("/api/images/headwear-hair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourcePath: image.path, action, colorId }) });
+      const d0 = await r0.json().catch(() => null);
+      if (!r0.ok || !d0?.taskId) { toast({ title: "Error", description: d0?.error || d0?.message || (locale === "ar" ? "فشل بدء المهمة" : "Failed to start"), variant: "destructive" }); return; }
+      for (let i = 0; i < 240; i++) {
+        await new Promise((res) => setTimeout(res, 2000));
+        const pr = await fetch(`/api/task/status?id=${d0.taskId}`);
+        const pd = await pr.json().catch(() => null);
+        if (pd?.status === "done" && pd.result) {
+          updateImage({ url: pd.result.url, path: pd.result.path, width: pd.result.width, height: pd.result.height });
+          toast({ title: locale === "ar" ? (action === "remove-headwear" ? "تم نزع غطاء الرأس" : "تم تغيير لون الشعر") : (action === "remove-headwear" ? "Headwear Removed" : "Hair Color Changed"), description: pd.result.facesRestored ? `${locale === "ar" ? "وجوه مقفلة" : "faces locked"}: ${pd.result.facesRestored}` : undefined });
+          return;
+        }
+        if (pd?.status === "error") { toast({ title: "Error", description: pd.error || "فشل", variant: "destructive" }); return; }
+      }
+      toast({ title: locale === "ar" ? "تجاوز المهلة" : "Timeout", variant: "destructive" });
+    } finally { setBusy(null); }
+  };
 
   // Brush-mask removal: the overlay exports a full-resolution PNG mask of the
   // painted object. Local LaMa inpainting regenerates ONLY the masked region —
@@ -1088,6 +1116,46 @@ export function ImageToolsPanel() {
                 {busy === "bg-change" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Palette className="h-3.5 w-3.5" />}
                 {locale === "ar" ? "غيّر الخلفية" : "Change BG"}
               </Button>
+            </CardContent>
+          </Card>
+
+          {/* نزع غطاء الرأس — أداة مستقلة (طلب المالك 2026-11-28) */}
+          <Card className="studio-panel border-panel-border">
+            <CardHeader className="py-2"><CardTitle className="text-xs flex items-center gap-2"><Users className="h-4 w-4" style={{ color: "var(--accent-cyan)" }} />{locale === "ar" ? "نزع غطاء الرأس" : "Remove Headwear"}</CardTitle></CardHeader>
+            <CardContent className="space-y-2">
+              <div className="flex items-center gap-2">
+                <select value={hwHairColor} onChange={(e) => setHwHairColor(e.target.value)} className="h-8 flex-1 text-[10px] bg-black/30 border border-cyan-accent/30 rounded px-1">
+                  {HAIR_COLORS.map((c) => (
+                    <option key={c.id} value={c.id}>{c.ar}{c.hex ? "" : ""}</option>
+                  ))}
+                </select>
+                <div className="h-6 w-6 rounded-full border" style={{ background: HAIR_COLORS.find((c) => c.id === hwHairColor)?.hex || "transparent" }} />
+              </div>
+              <Button size="sm" onClick={() => void runHeadwearHair("remove-headwear", hwHairColor)} disabled={!image || busy !== null} className="w-full h-9 text-[11px] bg-cyan-accent text-black hover:bg-cyan-accent/90">
+                {busy === "remove-headwear" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />}
+                {locale === "ar" ? "انزع الغطاء وأظهر الشعر" : "Remove & show hair"}
+              </Button>
+              <div className="text-[9px] text-muted-foreground">{locale === "ar" ? "يُظهر الشعر الطبيعي بدرجة اللون المختارة — الوجوه تبقى مقفلة حرفياً." : "Reveals natural hair in the chosen color — faces stay locked."}</div>
+            </CardContent>
+          </Card>
+
+          {/* لون الشعر — أداة مستقلة (طلب المالك 2026-11-28) */}
+          <Card className="studio-panel border-panel-border">
+            <CardHeader className="py-2"><CardTitle className="text-xs flex items-center gap-2"><Brush className="h-4 w-4" style={{ color: "var(--accent-cyan)" }} />{locale === "ar" ? "لون الشعر" : "Hair Color"}</CardTitle></CardHeader>
+            <CardContent className="space-y-2">
+              <div className="flex items-center gap-2">
+                <select value={hairColorId} onChange={(e) => setHairColorId(e.target.value)} className="h-8 flex-1 text-[10px] bg-black/30 border border-cyan-accent/30 rounded px-1">
+                  {HAIR_COLORS.filter((c) => c.id !== "natural").map((c) => (
+                    <option key={c.id} value={c.id}>{c.ar}</option>
+                  ))}
+                </select>
+                <div className="h-6 w-6 rounded-full border" style={{ background: HAIR_COLORS.find((c) => c.id === hairColorId)?.hex || "transparent" }} />
+              </div>
+              <Button size="sm" onClick={() => void runHeadwearHair("hair-color", hairColorId)} disabled={!image || busy !== null} className="w-full h-9 text-[11px] bg-cyan-accent text-black hover:bg-cyan-accent/90">
+                {busy === "hair-color" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Brush className="h-3.5 w-3.5" />}
+                {locale === "ar" ? "غيّر لون الشعر" : "Change hair color"}
+              </Button>
+              <div className="text-[9px] text-muted-foreground">{locale === "ar" ? "يغيّر لون الشعر فقط — القصة والوجه والغطاء والملابس كما هي." : "Changes hair color only — hairstyle, face, headwear and clothes stay."}</div>
             </CardContent>
           </Card>
 
