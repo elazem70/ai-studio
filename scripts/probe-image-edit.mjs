@@ -34,4 +34,6 @@ try {
   const body = e?.response?.data ?? e?.body ?? e?.details;
   console.log("[probe] body:", typeof body === "object" ? JSON.stringify(body).slice(0, 1500) : String(body).slice(0, 1500));
   console.log("[probe] full-json:", JSON.stringify(e, Object.getOwnPropertyNames(e)).slice(0, 2000));
+  process.exit(2); // النتيجة للبوابة: رمز 2 = المزوّد مقيّد (لا إطلاق)
 }
+process.exit(0);
