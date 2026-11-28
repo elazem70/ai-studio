@@ -32,8 +32,13 @@ import { logEvent } from "@/lib/logger";
 import { promises as fs } from "fs";
 import path from "path";
 import sharp from "sharp";
+import { dataRootSync } from "@/lib/security/resolve-file-path";
 
-const RESULTS_ROOT = path.resolve(process.cwd(), "data/results");
+// FIX 2026-11-28 (اختبار كل الأدوات): كان المسار process.cwd()-نسبي — في
+// build standalone يعمل الخادم من .next/standalone فتُحفظ نتائج التوليد
+// الذكي في .next/standalone/data/results (مرآة تُمسح مع كل بناء) بدل
+// data/results القانوني. توحيد الجذر مع بقية الأدوات عبر dataRootSync().
+const RESULTS_ROOT = path.join(dataRootSync(), "results");
 
 // ============================================================
 // Types
