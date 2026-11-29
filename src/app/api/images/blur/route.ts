@@ -21,7 +21,9 @@ export async function POST(req: NextRequest) {
     const outName = `blur-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
     const outPath = path.join(RESULTS_ROOT, outName);
     await fs.writeFile(outPath, buffer);
+    // أبعاد الناتج — الواجهة (updateImage) تحتاجهما لتحديث الصورة والتاريخ
+    const meta = await sharp(buffer).metadata();
     await logEvent({ category: "tryon", message: `Blurred radius=${radius}` });
-    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, radius, method: "sharp-blur" });
+    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, width: meta.width, height: meta.height, radius, method: "sharp-blur" });
   } catch (e) { return NextResponse.json({ error: "Blur failed", message: e instanceof Error ? e.message : "unknown" }, { status: 500 }); }
 }

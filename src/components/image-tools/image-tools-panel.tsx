@@ -374,7 +374,8 @@ export function ImageToolsPanel() {
         updateImage(d);
         toast({
           title: locale === "ar" ? `تم التحسين — ${level.labelAr}` : `Enhanced — ${level.label}`,
-          description: `${d.width}×${d.height} · ${d.method}`
+          description: d.warning ? d.warning : `${d.width}×${d.height} · ${d.method}`,
+          variant: d.warning ? "destructive" : "default",
         });
       } else {
         toast({ title: "Error", description: d.error || d.message, variant: "destructive" });
@@ -457,7 +458,7 @@ export function ImageToolsPanel() {
     pushHistory(SECTION_ID, `Tool: ${busy ?? "result"}`, next);
   };
 
-  const handleEnhance = async () => { if (!image) return; setBusy("enhance"); try { const h = await postWithHeadwearConfirm("/api/images/enhance", { sourcePath: image.path, quality: enhanceQuality }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم التحسين" : "Enhanced", description: `${d.width}×${d.height} · ${d.qualityLabel} (${d.method})` }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
+  const handleEnhance = async () => { if (!image) return; setBusy("enhance"); try { const h = await postWithHeadwearConfirm("/api/images/enhance", { sourcePath: image.path, quality: enhanceQuality }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم التحسين" : "Enhanced", description: d.warning ? d.warning : `${d.width}×${d.height} · ${d.qualityLabel} (${d.method})`, variant: d.warning ? "destructive" : "default" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
   const handleColorize = async () => { if (!image) return; setBusy("colorize"); try { const h = await postWithHeadwearConfirm("/api/images/colorize", { sourcePath: image.path }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم التلوين" : "Colorized" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };
 
   const handleRestore = async () => { if (!image) return; setBusy("restore"); try { const h = await postWithHeadwearConfirm("/api/images/restore", { sourcePath: image.path }); if (!h) return; const { r, d } = h; if (r.ok) { updateImage(d); toast({ title: locale === "ar" ? "تم الترميم" : "Restored" }); } else toast({ title: "Error", description: d.error || d.message, variant: "destructive" }); } finally { setBusy(null); } };

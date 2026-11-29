@@ -142,6 +142,7 @@ async function _POST_impl(req: NextRequest) {
     // borders if the model re-framed.
     let aiEnhancedBuffer: Buffer<ArrayBufferLike> | null = null;
     let aiSizeUsed: string | null = null;
+    let aiFailureWarning: string | null = null;
 
     try {
       // *** CRITICAL: ENHANCE prompt, not UPSCALE prompt ***
@@ -182,7 +183,13 @@ RESULT: A higher-QUALITY version of the same image — same content, same compos
         message: `AI Enhanced (quality, frame-locked): ${srcW}x${srcH} → AI canvas ${r.canvas} → edgeLock=${r.edgeLockApplied} → sharp resize to ${newW}x${newH}`,
       });
     } catch (aiErr) {
-      // AI failed — fall back to sharp-only multi-pass
+      // AI failed — fall back to sharp-only multi-pass.
+      // صراحة مع المالك (2026-11-30): لا تسقّط صامت — الرد يحمل تحذيرًا
+      // مفهومًا تعرضه الواجهة، بدل أن يظن أن «التحسين لا يعمل».
+      const isFilter = /content ?filter|contentFilter|1301/i.test(aiErr instanceof Error ? aiErr.message : String(aiErr));
+      aiFailureWarning = isFilter
+        ? "تحسين الذكاء الاصطناعي غير متاح حاليًا — مرشّح المزوّد رفض الطلب (قراراته عشوائية بين المحاولات). طبّقنا تحسينًا ميكانيكيًا (شحذ/ضوضاء) فقط — أعد المحاولة بعد دقيقة للحصول على التحسين الذكي الكامل."
+        : "تحسين الذكاء الاصطناعي غير متاح حاليًا (خطأ مزوّد). طبّقنا تحسينًا ميكانيكيًا فقط — أعد المحاولة لاحقًا.";
       await logEvent({
         category: "tryon",
         level: "warn",
@@ -254,6 +261,7 @@ RESULT: A higher-QUALITY version of the same image — same content, same compos
       qualityLabel: target.long,
       method,
       aiCanvasSize: aiSizeUsed,
+      ...(aiFailureWarning ? { warning: aiFailureWarning, aiFailed: true } : {}),
       pipeline: ["preprocess-denoise-sharpen", aiWasUsed ? "ai-enhance-details" : "no-ai", "sharp-resize-final"],
     });
   } catch (e) {

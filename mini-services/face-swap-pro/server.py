@@ -470,6 +470,56 @@ def _detect_sorted(img, hq=False):
     import numpy as np
     app = _ensure_hq() if hq else FACE_APP
     faces = app.get(img)
+    if not faces and hq:
+        # كاشف 640px قد يفوّت وجوهاً تجدها 320px (حالة حقيقية 2026-11-30:
+        # صورة عروس 882x1280 → 0 وجه @640 ووجه واحد @320). لا نعود فارغين
+        # ما دام الكاشف الافتراضي يمكنه الرؤية — الكشف أهم من الدقة هنا.
+        _ensure_face_app()  # FACE_APP يُنشأ بكسول — قد يكون None بعد الإقلاع
+        faces = FACE_APP.get(img)
+    h, w = img.shape[:2]
+    def area(f):
+        b = np.asarray(f.bbox).flatten()
+        return max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    return sorted(faces, key=area, reverse=True), w, h
+
+
+# AUX face models — genderage / 3D landmarks / 2D landmarks are UI extras:
+# they do NOT participate in swapping (inswapper needs only bbox + kps from
+# the DETECTOR, plus normed_embedding from `recognition` on the REFERENCE
+# face). Running them costs ~0.5-0.7s PER FACE per image. /swap and the
+# video-frame loop therefore run the analyzer with the unneeded models
+# temporarily popped out of the pack — same boxes, same landmarks, same
+# swap accuracy, several seconds (or minutes on long videos) saved.
+# [استعادة 2026-11-30 — الانحدار المكتشف بمقارنة النسخة المرجعية 2026-11-20:
+#  التحسين كان موجوداً في المرجع وسقط من الحالي أثناء إعادة الهيكلة اللاحقة]
+_AUX_MODEL_KEYS = ("genderage", "landmark_3d_68", "landmark_2d_106")
+
+def _detect_for_swap(img, hq=False, need_embedding=False):
+    """_detect_sorted WITHOUT the aux models (PERF).
+
+    need_embedding=True keeps `recognition` (the REFERENCE face must carry
+    normed_embedding for inswapper). Target-frame detection passes False.
+    The popped models are always restored in `finally`; brief concurrent
+    /detect calls may momentarily see them missing (they'd only skip
+    gender/age in the UI payload — detection itself is unaffected).
+    """
+    import numpy as np
+    app = _ensure_hq() if hq else FACE_APP
+    dropped = {}
+    skip = set(_AUX_MODEL_KEYS)
+    if not need_embedding:
+        skip.add("recognition")
+    for k in skip:
+        if k in app.models:
+            dropped[k] = app.models.pop(k)
+    try:
+        faces = app.get(img)
+        if not faces and hq:
+            # نفس الرجوع الاحتياطي في _detect_sorted (حالة 882x1280 الحقيقية)
+            _ensure_face_app()  # FACE_APP قد يكون None بعد الإقلاع
+            faces = FACE_APP.get(img)
+    finally:
+        app.models.update(dropped)
     h, w = img.shape[:2]
     def area(f):
         b = np.asarray(f.bbox).flatten()
@@ -681,7 +731,7 @@ def _swap_with_strength(result, tgt_face, id_face, max_extra=2):
         e_tgt = np.asarray(tgt_face.normed_embedding, dtype=np.float32).flatten()
         bx = np.asarray(tgt_face.bbox).flatten()
         for attempt in range(max_extra):
-            res_faces, _, _ = _detect_sorted(out, hq=True)
+            res_faces, _, _ = _detect_for_swap(out, hq=True, need_embedding=True)
             if not res_faces:
                 break
             best = min(
@@ -864,8 +914,8 @@ async def swap(req: Request):
         if face is None:
             return JSONResponse({"ok": False, "error": "Could not load face image"}, status_code=400)
 
-        src_faces, _, _ = _detect_sorted(src, hq=True)
-        face_faces, _, _ = _detect_sorted(face, hq=True)
+        src_faces, _, _ = _detect_for_swap(src, hq=True, need_embedding=True)
+        face_faces, _, _ = _detect_for_swap(face, hq=True, need_embedding=True)
         if not src_faces:
             return JSONResponse(
                 {"ok": False, "error": "No face detected in source image"},
@@ -1183,7 +1233,7 @@ def _run_video_job(job_id, mode, video_path, ref_data_url, mappings, max_frames)
         ref = _load_image(ref_data_url)
         if ref is None:
             raise RuntimeError("Could not load reference image")
-        ref_faces, _, _ = _detect_sorted(ref)
+        ref_faces, _, _ = _detect_for_swap(ref, need_embedding=True)
         if not ref_faces:
             raise RuntimeError("No face detected in reference image")
 
@@ -1233,7 +1283,7 @@ def _run_video_job(job_id, mode, video_path, ref_data_url, mappings, max_frames)
             if not ok or processed >= limit:
                 break
             processed += 1
-            faces, _, _ = _detect_sorted(frame)
+            faces, _, _ = _detect_for_swap(frame)
             boxes = []
             for f in faces:
                 b = np.asarray(f.bbox).flatten()
@@ -1969,8 +2019,8 @@ def _restore_faces_impl(body: dict):
     if src.shape[:2] != (rh, rw):
         src = cv2.resize(src, (rw, rh), interpolation=cv2.INTER_LANCZOS4)
 
-    src_faces, _, _ = _detect_sorted(src, hq=True)
-    res_faces, _, _ = _detect_sorted(res, hq=True)
+    src_faces, _, _ = _detect_for_swap(src, hq=True, need_embedding=True)
+    res_faces, _, _ = _detect_for_swap(res, hq=True, need_embedding=True)
     if not src_faces or not res_faces:
         return {
             "ok": True, "image": _encode_png(res),

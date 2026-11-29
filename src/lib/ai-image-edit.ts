@@ -41,20 +41,51 @@ export const AI_CANVAS_SIZES = [
 
 export type AiCanvasSize = (typeof AI_CANVAS_SIZES)[number];
 
-/** Pick the supported AI canvas whose aspect ratio is closest to the source. */
+/**
+ * Pick the best AI canvas for a source image.
+ *
+ * 2026-11-30 FIX (سبب «التحسين لا يعمل» على الصور ≥1150px): كان الاختيار
+ * يقيس فرق النسبة فقط، فكانت صورة مصدرها 1280×882 تُرسل إلى كانفس
+ * 1152×864 — أصغر من المصدر — فيُعيد الموديل رسمها بدقة أقل ثم يتمدّد
+ * الناتج إلى أبعاد المصدر: لا تحسن مرئي (بل طفيف التدهور). الآن النتيجة
+ * تُعاقب على «إعادة الرسم بدقة أقل من الضلع الأطول للمصدر» (تكلفتها
+ * ضعف تكلفتها انحراف النسبة)، فيُفضَّل كانفس أكبر من المصدر حين يوجد.
+ */
 export function pickAiCanvasSize(srcW: number, srcH: number): AiCanvasSize {
   const srcRatio = srcW / srcH;
+  const srcLong = Math.max(srcW, srcH);
   let best: AiCanvasSize = "1024x1024";
-  let bestDiff = Infinity;
+  let bestScore = Infinity;
   for (const s of AI_CANVAS_SIZES) {
     const [sw, sh] = s.split("x").map(Number);
-    const diff = Math.abs(sw / sh - srcRatio);
-    if (diff < bestDiff) {
-      bestDiff = diff;
+    const ratioDiff = Math.abs(sw / sh - srcRatio);
+    // De-resolution cost: rendering below the source's long side throws
+    // real pixels away — twice as harmful as a mild aspect pre-stretch.
+    const deRes = Math.max(0, srcLong - Math.max(sw, sh)) / srcLong;
+    const score = ratioDiff + deRes * 2;
+    if (score < bestScore) {
+      bestScore = score;
       best = s;
     }
   }
   return best;
+}
+
+// ---------------------------------------------------------------------------
+// Content-filter cool-down retries (2026-11-30 — سبب «التحسين لا يعمل»)
+// ---------------------------------------------------------------------------
+// سجل حقيقي 2026-11-29 19:23:26: «AI enhance failed, using sharp-only:
+// API request failed with status 400: {"contentFilter":[{"level":2,...» —
+// مرشّح المحتوى يرفض تعديل صور الأشخاص الحقيقيين قرارات عشوائية بين
+// المحاولات (نفس الدليل المثبت في garment-swap: محاولة بعد 30 ثانية تمرّ).
+// كانت كل مسارات aiEditFrameLocked (تحسين/تلوين/ترميم/تنعيم...) تسقط
+// بصمت إلى sharp-only عند أول رفض → المستخدم يرى نتيجة بلا أي تحسن.
+const CONTENT_FILTER_COOLDOWN_MS = 30_000;
+const CONTENT_FILTER_RETRY2_MS = 45_000;
+
+export function isAiContentFilterError(e: unknown): boolean {
+  const msg = String((e as Error)?.message ?? e ?? "");
+  return /content (filter|policy)|safety|blocked|Sensitive|flagged|1301|contentFilter/i.test(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,9 +262,32 @@ export async function aiEditFrameLocked(
   ];
 
   const zai = await getGatewayZai();
-  const res = await (zai.images.generations.edit as (o: unknown) => Promise<{
-    data?: Array<{ base64?: string }>;
-  }>)({ prompt: opts.prompt, images, size: canvas });
+  const callEdit = () =>
+    (zai.images.generations.edit as (o: unknown) => Promise<{
+      data?: Array<{ base64?: string }>;
+    }>)({ prompt: opts.prompt, images, size: canvas });
+
+  // جولتا سكون بدل محاولة واحدة — قرار المرشّح عشوائي بين المحاولات
+  // (الدليل الحقيقي garment-swap 17:49 + تحسين 19:23). عند استنفادهما
+  // يُرمى الخطأ للمستهلك ليطبّق تراجعه الخاص (sharp-only كملجأ أخير).
+  let res: { data?: Array<{ base64?: string }> };
+  try {
+    res = await callEdit();
+  } catch (e) {
+    if (!isAiContentFilterError(e)) throw e;
+    console.warn(
+      `[ai-edit] content-filtered — cool-down retry 1/2 in 30s (filter decisions vary between attempts)`
+    );
+    await new Promise((r) => setTimeout(r, CONTENT_FILTER_COOLDOWN_MS));
+    try {
+      res = await callEdit();
+    } catch (e2) {
+      if (!isAiContentFilterError(e2)) throw e2;
+      console.warn(`[ai-edit] cool-down retry 1 rejected — retry 2/2 in 45s`);
+      await new Promise((r) => setTimeout(r, CONTENT_FILTER_RETRY2_MS));
+      res = await callEdit(); // المحاولة الأخيرة — الرفض ينتقل للمستهلك
+    }
+  }
 
   const b64 = res?.data?.[0]?.base64;
   if (!b64) throw new Error("AI returned no image");

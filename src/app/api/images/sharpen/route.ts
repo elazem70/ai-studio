@@ -21,7 +21,9 @@ export async function POST(req: NextRequest) {
     const outName = `sharpen-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
     const outPath = path.join(RESULTS_ROOT, outName);
     await fs.writeFile(outPath, buffer);
+    // أبعاد الناتج — الواجهة (updateImage) تحتاجهما لتحديث الصورة والتاريخ
+    const meta = await sharp(buffer).metadata();
     await logEvent({ category: "tryon", message: `Sharpened sigma=${amount}` });
-    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, amount, method: "sharp-sharpen" });
+    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, width: meta.width, height: meta.height, amount, method: "sharp-sharpen" });
   } catch (e) { return NextResponse.json({ error: "Sharpen failed", message: e instanceof Error ? e.message : "unknown" }, { status: 500 }); }
 }

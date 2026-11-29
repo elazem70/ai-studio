@@ -42,7 +42,9 @@ export async function POST(req: NextRequest) {
     const outName = `filter-${filter}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
     const outPath = path.join(RESULTS_ROOT, outName);
     await fs.writeFile(outPath, buffer);
+    // أبعاد الناتج — الواجهة (updateImage) تحتاجهما لتحديث الصورة والتاريخ
+    const meta = await sharp(buffer).metadata();
     await logEvent({ category: "tryon", message: `Filter: ${filter}` });
-    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, filter, method: "sharp-filter" });
+    return NextResponse.json({ url: `/results/${outName}`, path: outPath, size: buffer.length, width: meta.width, height: meta.height, filter, method: "sharp-filter" });
   } catch (e) { return NextResponse.json({ error: "Filter failed", message: e instanceof Error ? e.message : "unknown" }, { status: 500 }); }
 }
