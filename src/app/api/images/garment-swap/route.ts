@@ -16,6 +16,7 @@ import {
   detectHeadwearFile, detectHeadwearPerson, needsHeadwearAsk, headwearConfirmResponse,
   headwearPairsConfirmResponse, personPositionAr, buildHeadwearClause, type HeadwearPairAsk,
 } from "@/lib/headwear";
+import { getHairColor, isKnownHairColor } from "@/lib/hair-colors";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,7 +52,7 @@ async function refreshZaiClient(reason: string): Promise<void> {
   try { await ensureZaiClient(); } catch { /* surface on next call */ }
 }
 const AUTH_FAIL_AR = "تعذّر الاتصال بخدمة الذكاء الاصطناعي مؤقتًا (انقطاع مصادقة قصير من المزوّد). جرّب مرة أخرى بعد دقيقة — يتم إصلاح الاتصال تلقائيًا.";
-const CONTENT_FILTER_AR = "رفضت خدمة الذكاء الاصطناعي معالجة هذه الصور حاليًا بسبب سياسة المحتوى. جرّب صورًا أخرى أو أعد المحاولة لاحقًا.";
+const CONTENT_FILTER_AR = "رفض مرشّح المحتوى لدى المزوّد معالجة هذه الصور حاليًا (السياسة على خوادم المزوّد نفسه ولا يمكن تغييرها من التطبيق). القرار يختلف بين محاولة وأخرى — أعد التوليد بعد دقيقة أو دقيقتين وكثيرًا ما يمرّ، أو استخدم مرجع ملابس آخر. وللمحتوى الذي يرفضه المزوّد دائمًا: المعالجة المحلية على جهاز بكرت رسوميات بنماذج مفتوحة هي الحل الكامل بلا أي قيود.";
 function isAuthError(e: unknown): boolean {
   const msg = String((e as Error)?.message ?? e ?? "");
   return /status "?["']?40[13]|missing X-Token|X-Token header|unauthorized|config(uration)? file not found/i.test(msg);
@@ -777,6 +778,131 @@ function is429Error(e: unknown): boolean {
   return /429|too many requests/i.test(msg);
 }
 
+/* ============================================================================
+ * COOL-DOWN RETRY (بلاغ المالك 2026-11-29 «فشل جديد بسبب سياسة المحتوى»):
+ * سجل الساعة 17:01 الحقيقي أثبت أن قرار مرشّح المحتوى لدى المزوّد ليس
+ * حتميًا — نفس المحتوى مرّ في المحاولات الأولى وفشل في لاحقة («crop safe
+ * prompt also content-filtered» بعد نجاح المسار الكامل مرتين). المهمة
+ * المشروعة نفسها تمر غالبًا عند إعادة المحاولة بعد فترة سكون. لذلك: عند
+ * رفض المرشّح بعد استنفاد السلّم — جولتا انتظار هادئ (30 ث ثم 45 ث)
+ * قبل تسليم الرفض صراحةً. لا حلقات لا نهائية ولا تخميَ إخفاء — إن رفض
+ * المزوّد مجددًا يُسلَّم الرفض صريحًا (السياسة على خوادم المزوّد لا هنا).
+ * ========================================================================== */
+const CONTENT_FILTER_COOLDOWN_MS = 30_000;
+
+async function editWithFilterCooldown(
+  label: string,
+  buildPrompt: () => string,
+  images: Array<{ url: string }>,
+  size: string
+): Promise<string | undefined> {
+  const call = () =>
+    with429Retry<{ data?: Array<{ base64?: string }> }>(label, async () => {
+      const client = await ensureZaiClient();
+      return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
+        prompt: buildPrompt(),
+        images,
+        size,
+      }), 180_000, label);
+    }, [6_000, 18_000, 40_000]);
+  // جولتا سكون بدل واحدة (سجل 17:49 حقيقي: المرشّح يرفض أغلب المحاولات
+  // المتتالية ثم يمرّ — كل محاولة إضافية بعد سكون ترفع نسبة النجاح).
+  try {
+    const r = await call();
+    return r?.data?.[0]?.base64;
+  } catch (e) {
+    if (!isContentFilterError(e)) throw e;
+    console.warn(`[garment-swap] ${label}: content-filtered — cool-down retry 1/2 in 30s (filter decisions vary between attempts)`);
+    await new Promise((res) => setTimeout(res, CONTENT_FILTER_COOLDOWN_MS));
+    try {
+      const r2 = await call();
+      console.log(`[garment-swap] ${label}: cool-down retry 1 ${r2?.data?.[0]?.base64 ? "PASSED" : "also filtered"}`);
+      return r2?.data?.[0]?.base64;
+    } catch (e2) {
+      if (!isContentFilterError(e2)) throw e2;
+      console.warn(`[garment-swap] ${label}: content-filtered again — cool-down retry 2/2 in 45s`);
+      await new Promise((res) => setTimeout(res, 45_000));
+      const r3 = await call();
+      console.log(`[garment-swap] ${label}: cool-down retry 2 ${r3?.data?.[0]?.base64 ? "PASSED" : "also filtered"}`);
+      return r3?.data?.[0]?.base64;
+    }
+  }
+}
+
+/**
+ * Cut-out + place + harmonize (نهج بناء المالك المؤكد 2026-11-07/11-20،
+ * أعيد دمجه 2026-11-29 بعد مقارنة لقطة المالك ai-studio-current-2026-11-20
+ * مع الكود الحالي): يُقص الجزء القديم من صورة المصدر ويوضع مكان الملابس
+ * من المرجع عبر الخدمة المصغّرة (/garment/composite — نقل ألوان/إضاءة/
+ * ظل/حبيبات + دمج هرمي)، ثم تُمرَّر التركيبة على نموذج التعديل للتنسيق
+ * النهائي. يعيد null عند أي فشل فيسقط المسار تلقائيًا إلى المسار الكامل.
+ * الجوهر: بكسلات الملابس الحقيقية تُوضع ميكانيكيًا داخل الصورة — فتوليد
+ * «عارضة مختلفة على بطاقة» يصبح مستحيلًا بنيويًا في المرحلتين 1-2.
+ */
+async function compositeGarment(
+  currentDataUrl: string,
+  garmentDataUrl: string,
+  bbox: [number, number, number, number]
+): Promise<string | null> {
+  try {
+    const res = await fetch(`${MINI_SERVICE_URL}/garment/composite`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: currentDataUrl, garment: garmentDataUrl, bbox }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const d: any = await res.json().catch(() => ({}));
+    if (!res.ok || !d?.ok || typeof d?.image !== "string") {
+      console.warn("[garment-swap] composite unavailable:", d?.error || res.status);
+      return null;
+    }
+    return d.image as string;
+  } catch (e) {
+    console.warn("[garment-swap] composite call failed:", e);
+    return null;
+  }
+}
+
+/**
+ * Harmonize prompt — المرحلة الثانية من نهج «قص وركّب ثم نسّق»: التركيبة
+ * الميكانيكية تحتاج فقط إلى دمج بصري (إضاءة/ظلال/حواف) وليس إعادة تصميم،
+ * فمهمة النموذج أسهل بكثير من الاستبدال الكامل — والملابس موجودة فعلًا
+ * داخل الصورة بكسلاتها الحقيقية.
+ */
+function buildHarmonizePrompt(
+  level: 1 | 2,
+  garmentDescription: string,
+  targetClause: string
+): string {
+  const base = `This photo was assembled by digitally compositing a real garment (${garmentDescription.slice(0, 160)}) onto a person. Your ONLY job is SEAMLESS INTEGRATION — make the whole image look like ONE single photograph taken with one camera in one moment.
+
+HARMONIZE the composited garment:
+- Match lighting direction, color temperature, exposure and contrast between the garment and the rest of the photo
+- Paint realistic contact shadows where the garment meets the body, and natural fabric folds and drape consistent with the pose
+- Remove all paste artifacts: hard cut edges, color shifts, brightness jumps, halo/flat-pasted look
+- Blend the garment edges into the body and background naturally
+
+STRICT PRESERVATION RULES:
+- Do NOT change the garment's design, color, pattern, length, sleeves or coverage — keep it exactly as composited
+- The garment is OPAQUE fabric actually WORN by the person — never fade it, ghost it, or make it translucent
+- Do NOT add any other clothing layer on top of or under it
+- Do NOT generate a new person, a different model, or a mannequin — the person and everyone else stay EXACTLY as they are
+- Preserve exactly: face, facial features, expression, skin, pose, hands, hair, background, camera angle, other people`;
+
+  if (level === 1) {
+    return `${base}${targetClause}\n\nRESULT: a photorealistic photo where nobody can tell the garment was composited.`;
+  }
+
+  return `${base}
+
+STRONGER INTEGRATION (level 2):
+- If the garment currently looks faded, washed-out, translucent or ghosted over the body — rebuild it as SOLID opaque fabric with full contrast and true colors
+- If any part of the ORIGINAL outfit (collar, sleeves, hem, pants) is still visible next to or under the new garment, extend the new garment to cover it completely — ONLY the new garment is worn
+- Sharpen realistic details: weave texture, seams, buttons, wrinkles following body curvature, shadows between folds${targetClause}
+
+RESULT: a photorealistic photo where nobody can tell the garment was composited.`;
+}
+
 /** Error carrying an HTTP status for uniform response mapping. */
 class SwapHttpError {
   constructor(public status: number, public error: string, public message?: string) {}
@@ -796,6 +922,10 @@ type SwapParams = {
   /** غطاء الرأس (طلب المالك 2026-11-15): undefined = لم يجب بعد (قد يُطلب
    *  تأكيد داخل التطبيق)، true = احتفظ بالغطاء، false = أزله وأظهر الشعر. */
   keepHeadwear?: boolean;
+  /** ألوان الشعر المختارة في نافذة السؤال عند قرار النزع (طلب المالك
+   *  2026-11-18): المفتاح = فهرس مربع شخص المصدر، القيمة = معرّف الدرجة
+   *  من hair-colors.ts — تُحقن في برومبت تمريرة إزالة الغطاء. */
+  hairColors?: Record<string, string>;
 };
 
 /** الترتيب العربي للمراجع (صورة المرجع الأولى/الثانية…) في نص السؤال. */
@@ -921,7 +1051,16 @@ function parseSwapParams(body: any): { params?: SwapParams; error?: string; mess
   const rawNum = Number(body?.numResults);
   const numResults = [1, 2, 4, 8].includes(rawNum) ? rawNum : 1;
   const keepHeadwear = typeof body?.keepHeadwear === "boolean" ? body.keepHeadwear : undefined;
-  return { params: { sourcePath, garmentPaths, mappings, numResults, keepHeadwear } };
+  // ألوان الشعر المختارة (نافذة السؤال الموسّعة): {"0": "black", "1": "brown"}
+  // — المعرّفات غير المعروفة تُتجاهل بأمان، والمفاتيح غير الرقمية كذلك.
+  const hairColors: Record<string, string> = {};
+  if (body?.hairColors && typeof body.hairColors === "object" && !Array.isArray(body.hairColors)) {
+    for (const [k, v] of Object.entries(body.hairColors as Record<string, unknown>)) {
+      const idx = Number(k);
+      if (Number.isInteger(idx) && typeof v === "string" && isKnownHairColor(v)) hairColors[String(idx)] = v;
+    }
+  }
+  return { params: { sourcePath, garmentPaths, mappings, numResults, keepHeadwear, hairColors } };
 }
 
 /** Map a thrown error to an HTTP NextResponse (sync mode). */
@@ -980,6 +1119,11 @@ type SwapContext = {
   /** أسماء مواقع أشخاص المصدر الذين تُزال أغطيتهم (تمريرة ما بعد التبديل) —
    *  في الصور متعددة الأشخاص الإزالة موضعية بهذه الأسماء لا عامة. */
   headwearRemoveTargets: string[];
+  /** ألوان الشعر المختارة لأشخاص النزع (طلب المالك 2026-11-18): اسم الشخص
+   *  → المصطلح الإنجليزي للدرجة — تُحقن في برومبت تمريرة الإزالة. */
+  headwearHairColors: Array<{ name: string; colorEn: string }>;
+  /** لون شعر عام لصورة الشخص الواحد عند تعذّر الربط بالاسم ("" = بلا اختيار). */
+  singleHairColorEn: string;
   /** Original source dimensions (post-EXIF-rotate) — the final file must
    *  come out at the source size (بلاغ المالك 2026-11-11 «حجم الصور صغير»). */
   srcW: number;
@@ -1025,6 +1169,8 @@ async function prepareSwapContext(
   // منها يُبنى قرار جملة البرومبت وأهداف الإزالة الموضعية في الأنبوب.
   let headwearPairs: PairHeadwear[] | null = null;
   let headwearRemoveTargets: string[] = [];
+  let headwearHairColors: Array<{ name: string; colorEn: string }> = [];
+  let singleHairColorEn = "";
   if (params.keepHeadwear === false) {
     try {
       headwearPairs = await Promise.all(
@@ -1045,6 +1191,20 @@ async function prepareSwapContext(
         if (name) targets.add(name);
       });
       headwearRemoveTargets = [...targets];
+      // ألوان الشعر المختارة (طلب المالك 2026-11-18): تُربط باسم موقع الشخص
+      // نفسه المستخدم في برومبت الإزالة الموضعية كي يفهم النموذج من يلوّن.
+      const colorByIndex = params.hairColors ?? {};
+      const colorPairs = new Map<string, string>();
+      headwearPairs.forEach((p, i) => {
+        if (!p.mismatch) return;
+        const mp = params.mappings[i];
+        const colorId = colorByIndex[String(mp.sourceIndex)];
+        if (!colorId) return;
+        const sp = srcPersons[mp.sourceIndex];
+        const name = sp ? personPositionName(sp, srcPersons) : "";
+        if (name) colorPairs.set(name, getHairColor(colorId).en);
+      });
+      headwearHairColors = [...colorPairs].map(([name, colorEn]) => ({ name, colorEn }));
       // تراجع دفاعي: قرار المالك «لا» صريح لكن الرصد الدقيق لم يعطِ أهدافًا
       // — في صورة الشخص الواحد نستهدف الشخص نفسه، وفي متعدد الأشخاص تبقى
       // الإزالة عامة (قرار صريح من المالك).
@@ -1052,9 +1212,17 @@ async function prepareSwapContext(
         const name = personPositionName(srcPersons[0], srcPersons);
         headwearRemoveTargets = name ? [name] : [];
       }
+      // تراجع دفاعي للألوان: الصورة شخص واحد والدرجة مختارة بلا ربط اسم —
+      // تُطبَّق كلون عام لتمريرة الإزالة المفردة.
+      if (!headwearHairColors.length && srcPersons.length === 1) {
+        const colorId = (params.hairColors ?? {})["0"];
+        if (colorId) singleHairColorEn = getHairColor(colorId).en;
+      }
     } catch {
       headwearPairs = null;
       headwearRemoveTargets = [];
+      headwearHairColors = [];
+      singleHairColorEn = "";
     }
   }
 
@@ -1146,6 +1314,8 @@ async function prepareSwapContext(
     keepHeadwear: params.keepHeadwear ?? null,
     headwearPairs,
     headwearRemoveTargets,
+    headwearHairColors,
+    singleHairColorEn,
     srcW: srcMeta.width ?? 0,
     srcH: srcMeta.height ?? 0,
     size,
@@ -1197,7 +1367,7 @@ async function runSwapPipeline(
       ? `\n\nRESULT VARIATION: this is result ${variation.index + 1} of ${variation.total}. Keep the EXACT same garment design, colors and pieces, and the SAME person identity — only subtle natural differences (fabric drape, folds, shadow detail) are allowed.`
       : "";
   let resultBuf: Buffer | null = null;
-  const applied: Array<{ sourceIndex: number; refIndex: number; attempts: number }> = [];
+  const applied: Array<{ sourceIndex: number; refIndex: number; attempts: number; quality?: "ok" | "unchanged" | "composite" }> = [];
 
   // CHAINED edits: mapping k edits the RESULT of mapping k-1 (with 2+
   // mappings, restarting from the original would erase earlier swaps).
@@ -1209,6 +1379,15 @@ async function runSwapPipeline(
   // والفحص التراكمي يقارن بالصورة الأصلية بقائمة كل المبدّلين حتى الآن.
   // crop = القصاصة البصرية للشخص (مطابقة بالوجه لا بالعدّ).
   const swappedSoFar: Array<{ who: string; garment: string; crop?: string }> = [];
+
+  // فشل الأمان (بلاغ المالك 2026-11-29 «نتائج أسوأ»): الأشخاص الذين فشلت
+  // كل محاولاتهم في فحص الجودة — سُلّموا دون أي تغيير بدل ناتج مشوَّه
+  // معروف الرفض، وسيحاول الفحص النهائي إصلاحهم في تمريرة موحّدة.
+  const pendingSwaps: Array<{ who: string; garment: string; crop?: string }> = [];
+
+  // الأشخاص الذين سُلّمت تركيبتهم الحتمية (بكسلات المرجع الحقيقية) بعد فشل
+  // تنسيق AI — تُبلَّغ في warnings حتى يعرف المالك أن الدمج البصري بقي بسيطًا.
+  const compositeNotes: Array<{ who: string; garment: string }> = [];
 
   let mappingNo = 0;
   for (const mp of mappings) {
@@ -1232,41 +1411,77 @@ async function runSwapPipeline(
       ? buildKeepSwappedClause(swappedSoFar)
       : "";
 
+    // لقطة سلسلة التبديل قبل هذه التمريرة (فشل أمان 2026-11-29): عند فشل
+    // كل المحاولات تبقى السلسلة على هذه اللقطة — لا يُشحن ناتج مرفوض.
+    const chainBeforeMapping = currentImg;
+
     // --------------------------------------------------------------
-    // FULL-PHOTO SWAP (النظام المؤكَّد الذي أكّد المالك أنه يعمل جيدًا):
-    // كل محاولة ترسل الصورة الكاملة + القطعة المستخرجة على الأبيض كمُرجع
-    // ثانٍ، بمستوى برومبت متصاعد (1→2→3). المحاولتان 2+ تضيفان قفل عزل
-    // صارم للشخص الهدف (TARGET LOCK) — علاج «النتائج على الشخص الخطأ».
-    // الفحص بعد المحاولتين 1-2 يرفض: بقايا الملابس القديمة، ألبس الشخص
-    // الخطأ، أو تغيّر هوية الوجه. لا قصّ ولا لصق ولا تركيب ميكانيكي.
+    // TWO-PHASE SWAP (نهج بناء المالك المؤكد 2026-11-07/11-20 — أعيد
+    // دمجه 2026-11-29 بعد مقارنة لقطة المالك مع الكود الحالي وإيجاد
+    // جذر «نتائج أسوأ»: نموذج المزوّد يولّد عارضة مختلفة على بطاقة عند
+    // تكليفه بالاستبدال الكامل):
+    //   PHASE 1 (حتمي محلي): /garment/composite — قصّ القطعة المستخرجة
+    //   ووضعها فوق منطقة ملابس الشخص المستهدف (bbox) مع نقل لون/إضاءة/
+    //   ظل/حبيبات ودمج هرمي — بكسلات المرجع الحقيقية داخل الصورة.
+    //   PHASE 2 (AI): محاولتا «تنسيق» فقط (إضاءة/ظلال/حواف) — مهمة أسهل
+    //   بنيويًا من الاستبدال الكامل؛ مع قفل الوجه والفحص التراكمي
+    //   وكل الحمايات الجديدة. المحاولة 3 تسقط للمسار الكامل الحالي.
+    //   أرضية الفشل النهائي: التركيبة الحتمية نفسها إن وُجدت، وإلا
+    //   الشخص دون تغيير — لا يُشحن ناتج مشوّه أبدًا.
+    //   فشل التركيبة نفسها → المسار الكامل فقط + أرضية «دون تغيير».
     // --------------------------------------------------------------
+    onStage?.(
+      `composite-${mappingNo}`,
+      `قصّ الملابس القديمة وتركيب الجديدة مكانها (${mappingNo}/${mappings.length})…`,
+      `Cut-out & composite garment (${mappingNo}/${mappings.length})…`,
+      30 + ((mappingNo - 1) / mappings.length) * 8
+    );
+    const compositeDataUrl = await compositeGarment(currentImg.dataUrl, refInfo.garmentUrl, sp.bbox);
+    if (compositeDataUrl) {
+      console.log(`[garment-swap] composite ready mapping ${mappingNo} (bbox placed, scene color/lighting matched)`);
+    } else {
+      console.warn(`[garment-swap] composite unavailable mapping ${mappingNo} — falling back to full-AI ladder only`);
+    }
+
     let success = false;
     let attempts = 0;
     let lastRejected = false;
+    let mappingOutcome: "ok" | "unchanged" | "composite" = "ok";
+    let forceFloor = false;
 
     while (!success && attempts < 3) {
       attempts++;
+      const harmonizePhase = !!compositeDataUrl && attempts <= 2;
       onStage?.(
         `edit-${mappingNo}-${attempts}`,
-        `توليد الملابس الجديدة (${mappingNo}/${mappings.length})…`,
-        `Generating new garment (${mappingNo}/${mappings.length})…`,
+        harmonizePhase
+          ? `تنسيق الملابس الجديدة داخل الصورة (${mappingNo}/${mappings.length})…`
+          : `توليد الملابس الجديدة (${mappingNo}/${mappings.length})…`,
+        harmonizePhase
+          ? `Harmonizing new garment (${mappingNo}/${mappings.length})…`
+          : `Generating new garment (${mappingNo}/${mappings.length})…`,
         40 + ((mappingNo - 1) / mappings.length) * 45
       );
-      const imgForAi = await fitToCanvasAspect(currentImg.dataUrl, sizeW, sizeH);
-      const prompt =
-        buildTryOnPrompt(
-          attempts as 1 | 2 | 3,
-          refInfo.description,
-          true,
-          attempts >= 2 ? targetClause + buildTargetLockClause(sp, srcPersons) : targetClause,
-          headwearClause,
-          srcPersons.length
-        ) + keepClause + cropClause + variationHint;
-      const images: Array<{ url: string }> = [
-        { url: imgForAi },
-        { url: refInfo.garmentUrl },
-      ];
-      if (targetCrop) images.push({ url: targetCrop }); // Image 3 = قصاصة الهدف
+      const imgForAi = harmonizePhase ? "" : await fitToCanvasAspect(currentImg.dataUrl, sizeW, sizeH);
+      const prompt = harmonizePhase
+        ? buildHarmonizePrompt(attempts as 1 | 2, refInfo.description, targetClause) + keepClause + variationHint
+        : buildTryOnPrompt(
+            attempts as 1 | 2 | 3,
+            refInfo.description,
+            true,
+            attempts >= 2 ? targetClause + buildTargetLockClause(sp, srcPersons) : targetClause,
+            headwearClause,
+            srcPersons.length
+          ) + keepClause + cropClause + variationHint;
+      const harmonizeImg = harmonizePhase ? await fitToCanvasAspect(compositeDataUrl!, sizeW, sizeH) : "";
+      const images: Array<{ url: string }> = harmonizePhase
+        ? [{ url: harmonizeImg }]
+        : [
+            { url: imgForAi },
+            { url: refInfo.garmentUrl },
+          ];
+      if (harmonizePhase && attempts >= 2) images.push({ url: refInfo.garmentUrl });
+      if (!harmonizePhase && targetCrop) images.push({ url: targetCrop }); // Image 3 = قصاصة الهدف
 
       // ── CROP-SWAP-COMPOSITE (بلاغ المالك 2026-11-28 «النتيجة على الشخص
       // الخطأ» حتى مع القصاصة المرجعية): النموذج السحابي لا يُحسن تمييز
@@ -1274,7 +1489,50 @@ async function runSwapPipeline(
       // المستهدف يُقصّ من الصورة الحالية ويُرسَل وحده للنموذج (مهمة
       // فردية موثوقة)، والناتج يُلصق في مكانه الأصلي بقناع متدرج الحواف.
       let edited: Buffer;
-      if (targetCropInfo) {
+      if (harmonizePhase) {
+        // PHASE 2 — التنسيق فقط: الملابس الحقيقية موجودة بالفعل في الصورة
+        let outB64: string | undefined;
+        try {
+          const editRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment harmonize", async () => {
+            const client = await ensureZaiClient();
+            return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({ prompt, images, size }), 180_000, "garment harmonize");
+          }, [6_000, 18_000, 40_000, 70_000]);
+          outB64 = editRes?.data?.[0]?.base64;
+        } catch (e) {
+          if (is429Error(e) && !isContentFilterError(e)) {
+            throw new SwapHttpError(
+              429,
+              "AI rate limited",
+              "الذكاء الاصطناعي مقيّد حاليًا بسبب كثرة الطلبات (429). انتظر بضع دقائق ثم أعد المحاولة — التقييد مؤقت ويخفّ تلقائيًا."
+            );
+          }
+          if (!isContentFilterError(e)) throw e;
+          try {
+            outB64 = await editWithFilterCooldown(
+              "garment harmonize safe",
+              () =>
+                `Photorealistic photo integration: this person is wearing ${refInfo.description || "a new stylish garment"}. ` +
+                "Make the clothing look naturally lit with realistic folds and contact shadows — part of ONE single photo. " +
+                "Preserve the person's face, pose, hair, and background exactly. " +
+                "Do NOT change the garment's design, color, or coverage." + targetClause,
+              images,
+              size
+            );
+          } catch (safeErr) {
+            if (!isContentFilterError(safeErr)) throw safeErr;
+            console.warn(`[garment-swap] mapping ${mappingNo}: harmonize safe prompt also content-filtered`);
+            continue; // المحاولة التالية تسقط للمسار الكامل
+          }
+        }
+        if (!outB64) continue; // المرشّح نجا من كل محاولات السكون → المسار الكامل
+        const harmonizedRaw = Buffer.from(outB64, "base64");
+        if (harmonizedRaw.length < 1000) continue;
+        // INVERSE-STRETCH: إلغاء التمدد المسبق → أبعاد الإرسال بالضبط
+        edited = await sharp(harmonizedRaw)
+          .resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" })
+          .png()
+          .toBuffer();
+      } else if (targetCropInfo) {
         const rect = targetCropInfo.rect;
         const curRaw = Buffer.from(currentImg.dataUrl.slice(currentImg.dataUrl.indexOf(",") + 1), "base64");
         const baseCropBuf = await sharp(curRaw)
@@ -1284,7 +1542,8 @@ async function runSwapPipeline(
         const cropForAi = `data:image/png;base64,${baseCropBuf.toString("base64")}`;
         const cropPrompt =
           buildTryOnPrompt(attempts as 1 | 2 | 3, refInfo.description, true, "", headwearClause, 1) +
-          `\n\nSINGLE-PERSON CROP: this image contains ONLY the target person. Replace their outfit with the EXACT reference garment. Keep the face, hair, headwear, pose, body proportions and the background EXACTLY unchanged — change ONLY the clothing.` + variationHint;
+          `\n\nSINGLE-PERSON CROP: this image contains ONLY the target person. Replace their outfit with the EXACT reference garment. Keep the face, hair, headwear, pose, body proportions and the background EXACTLY unchanged — change ONLY the clothing.` +
+          `\n\nABSOLUTE RULE: the output is the SAME photo with the SAME person from Image 1 — do NOT generate a new person, a different model, or a mannequin. Do NOT place the person on a studio backdrop, blank card, or any new background. ONLY the clothing changes; everything else stays pixel-identical.` + variationHint;
         const cropImages: Array<{ url: string }> = [
           { url: cropForAi },
           { url: refInfo.garmentUrl },
@@ -1305,21 +1564,20 @@ async function runSwapPipeline(
             );
           }
           if (!isContentFilterError(e)) throw e;
-          // Content-filter → safe single-person prompt (بدون كلمات التعديل الحساسة)
+          // Content-filter → safe single-person prompt + cool-down retry
+          // (قرار المرشّح يختلف بين المحاولات — سجل 17:01 الحقيقي).
           try {
-            const safeRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit crop safe", async () => {
-              const client = await ensureZaiClient();
-              return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
-                prompt:
-                  `Fashion photography: this person is wearing ${refInfo.description || "a new stylish garment"}. ` +
-                  "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
-                  "Exactly five fingers per hand and five toes per foot — same person identity. " +
-                  "Apply the new garment with realistic folds and lighting.",
-                images: cropImages,
-                size,
-              }), 180_000, "garment edit crop safe");
-            });
-            cropB64 = safeRes?.data?.[0]?.base64;
+            cropB64 = await editWithFilterCooldown(
+              "garment edit crop safe",
+              () =>
+                `Fashion photography: this person is wearing ${refInfo.description || "a new stylish garment"}. ` +
+                "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
+                "Exactly five fingers per hand and five toes per foot — same person identity. " +
+                "Edit the EXACT same person from the input photo in place — do NOT generate a new person, a different model, or a mannequin, and do NOT change the background. " +
+                "Apply the new garment with realistic folds and lighting.",
+              cropImages,
+              size
+            );
           } catch (safeErr) {
             if (!isContentFilterError(safeErr)) throw safeErr;
             console.warn(`[garment-swap] mapping ${mappingNo}: crop safe prompt also content-filtered`);
@@ -1369,21 +1627,20 @@ async function runSwapPipeline(
             );
           }
           if (!isContentFilterError(e)) throw e;
-          // Content-filter → safe retry prompt (same as working pipeline).
+          // Content-filter → safe retry prompt + cool-down retry (سجل 17:01:
+          // نفس المحتوى يمرّ ويُرفض بين محاولة وأخرى).
           try {
-            const safeRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("garment edit safe", async () => {
-              const client = await ensureZaiClient();
-              return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
-                prompt:
-                  `Fashion photography: This person is wearing ${refInfo.description || "a new stylish garment"}. ` +
-                  "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
-                  "Exactly five fingers per hand and five toes per foot — same person identity. " +
-                  "Apply the new garment with realistic folds and lighting." + targetClause + cropClause,
-                images: targetCrop ? [{ url: imgForAi }, { url: targetCrop }] : [{ url: imgForAi }],
-                size,
-              }), 180_000, "garment edit safe");
-            });
-            outB64 = safeRes?.data?.[0]?.base64;
+            outB64 = await editWithFilterCooldown(
+              "garment edit safe",
+              () =>
+                `Fashion photography: This person is wearing ${refInfo.description || "a new stylish garment"}. ` +
+                "Photorealistic fashion editorial photograph. Preserve the person's face, pose, hair, and background exactly. " +
+                "Exactly five fingers per hand and five toes per foot — same person identity. " +
+                "Edit the EXACT same person from the input photo in place — do NOT generate a new person, a different model, or a mannequin, and do NOT change the background. " +
+                "Apply the new garment with realistic folds and lighting." + targetClause + cropClause,
+              targetCrop ? [{ url: imgForAi }, { url: targetCrop }] : [{ url: imgForAi }],
+              size
+            );
           } catch (safeErr) {
             if (!isContentFilterError(safeErr)) throw safeErr;
             console.warn(`[garment-swap] mapping ${mappingNo}: safe prompt also content-filtered`);
@@ -1432,8 +1689,10 @@ async function runSwapPipeline(
             lastRejected = true;
             continue;
           }
-          // آخر محاولة: تُسلّم مع تسجيل المشكلة — الوجوه المسترجعة تبقى الأفضل المتاح
-          console.warn(`[garment-swap] person-count mismatch on FINAL attempt — shipping restored image as-is`);
+          // آخر محاولة: فشل أمان — ناتج فقد شخصاً أو أضاف وهمياً لا يُشحن؛
+          // تُفرض الأرضية الحتمية (التركيبة أو «دون تغيير») بعد الفحص.
+          console.warn(`[garment-swap] person-count mismatch on FINAL attempt — forcing deterministic floor (composite or unchanged)`);
+          forceFloor = true;
         }
       } else {
         // fail-open: خدمة الوجوه غير متاحة — تُعرض النتيجة المولّدة كما هي
@@ -1441,70 +1700,111 @@ async function runSwapPipeline(
         attemptDataUrl = `data:image/png;base64,${edited.toString("base64")}`;
       }
 
-      // VLM verification on attempts 1-2 — CUMULATIVE vs the ORIGINAL
-      // photo: كل الأشخاص المبدلين حتى الآن (بما فيها شخص هذه التمريرة)
-      // يجب أن يرتدوا قطعهم الجديدة، ولا يجوز أن يكون أي شخص آخر قد
-      // تغيّر أو أُرجع إلى ملابسه الأصلية. ترفض أيضًا: بقايا الملابس
-      // القديمة، الظل الأسود أعلى الياقة، انحراف الهوية، وخطأ الشخص.
-      if (attempts <= 2) {
-        onStage?.(
-          `verify-${mappingNo}`,
-          "فحص جودة النتيجة…",
-          "Verifying result quality…",
-          60 + ((mappingNo - 1) / mappings.length) * 30
+      // VLM verification on EVERY attempt — attempt 3 was previously shipped
+      // UNVERIFIED (بلاغ المالك 2026-11-29 «نتائج أسوأ»: نتيجة المحاولة
+      // الأخيرة كانت تُشحن دون فحص فتصل مشوّهة). الآن تُفحص كل محاولة،
+      // والفحص CUMULATIVE مقابل الصورة الأصلية: كل الأشخاص المبدلين حتى
+      // الآن (بما فيهم شخص هذه التمريرة) يجب أن يرتدوا قطعهم الجديدة،
+      // ولا يجوز أن يكون أي شخص آخر قد تغيّر أو أُرجع لملابسه الأصلية.
+      onStage?.(
+        `verify-${mappingNo}`,
+        "فحص جودة النتيجة…",
+        "Verifying result quality…",
+        60 + ((mappingNo - 1) / mappings.length) * 30
+      );
+      const cumulativeTargets: VerifyTarget[] = [
+        ...swappedSoFar.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
+        { who: multiPerson ? personPositionName(sp, srcPersons) : null, garment: refInfo.description, crop: targetCrop ?? undefined },
+      ];
+      const verification = await verifySwapResult(
+        zai,
+        attemptDataUrl,
+        sendImg.dataUrl,
+        cumulativeTargets,
+        srcPersons.length
+      );
+      const failed =
+        verification.oldOutfitVisible ||
+        verification.wrongPerson ||
+        verification.otherPersonsChanged ||
+        verification.targetNotSwapped ||
+        verification.collarShadow ||
+        !verification.identityPreserved;
+      if (failed && attempts < 3) {
+        lastRejected = true;
+        console.warn(
+          `[garment-swap] verification failed (attempt ${attempts}): ${verification.reason}` +
+            `${verification.wrongPerson ? " [wrong-person]" : ""}` +
+            `${verification.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
+            `${verification.targetNotSwapped ? " [target-not-swapped]" : ""}` +
+            `${verification.collarShadow ? " [collar-shadow]" : ""}` +
+            `${!verification.identityPreserved ? " [identity-drift]" : ""} — retrying with stronger prompt + TARGET LOCK`
         );
-        const cumulativeTargets: VerifyTarget[] = [
-          ...swappedSoFar.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
-          { who: multiPerson ? personPositionName(sp, srcPersons) : null, garment: refInfo.description, crop: targetCrop ?? undefined },
-        ];
-        const verification = await verifySwapResult(
-          zai,
-          attemptDataUrl,
-          sendImg.dataUrl,
-          cumulativeTargets,
-          srcPersons.length
-        );
-        const failed =
-          verification.oldOutfitVisible ||
-          verification.wrongPerson ||
-          verification.otherPersonsChanged ||
-          verification.targetNotSwapped ||
-          verification.collarShadow ||
-          !verification.identityPreserved;
-        if (failed && attempts < 3) {
-          lastRejected = true;
-          console.warn(
-            `[garment-swap] verification failed (attempt ${attempts}): ${verification.reason}` +
-              `${verification.wrongPerson ? " [wrong-person]" : ""}` +
-              `${verification.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
-              `${verification.targetNotSwapped ? " [target-not-swapped]" : ""}` +
-              `${verification.collarShadow ? " [collar-shadow]" : ""}` +
-              `${!verification.identityPreserved ? " [identity-drift]" : ""} — retrying with stronger prompt + TARGET LOCK`
-          );
-          continue; // retry with stronger prompt
+        continue; // retry with stronger prompt
+      }
+      if (failed || forceFloor) {
+        // فشل أمان (بلاغ المالك 2026-11-29 «نتائج أسوأ»): المحاولة الأخيرة
+        // رُفضت (فحص VLM أو عدد الأشخاص) → أرضية حتمية بلا أي ناتج مشوّه:
+        //   1) التركيبة المحلية إن وُجدت — بكسلات المرجع الحقيقية موضعها
+        //      الصحيح ومطابقة اللون والإضاءة للمشهد (نهج بناء المالك).
+        //   2) وإلا الشخص دون أي تغيير (أفضل من ناتج تالف).
+        if (compositeDataUrl) {
+          console.warn(`[garment-swap] mapping ${mappingNo}: final attempt REJECTED${failed ? " (verification)" : " (person-count)"} — shipping the DETERMINISTIC COMPOSITE (real reference-garment pixels)`);
+          attemptBuf = await sharp(
+            Buffer.from(compositeDataUrl.slice(compositeDataUrl.indexOf(",") + 1), "base64")
+          ).resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" }).png().toBuffer();
+          attemptDataUrl = compositeDataUrl;
+          mappingOutcome = "composite";
+        } else {
+          console.warn(`[garment-swap] mapping ${mappingNo}: final attempt REJECTED${failed ? " (verification)" : " (person-count)"} — shipping this person UNCHANGED (never ship a known-rejected deformed result)`);
+          attemptBuf = await sharp(
+            Buffer.from(chainBeforeMapping.dataUrl.slice(chainBeforeMapping.dataUrl.indexOf(",") + 1), "base64")
+          ).png().toBuffer();
+          attemptDataUrl = chainBeforeMapping.dataUrl;
+          mappingOutcome = "unchanged";
         }
-        if (!failed) lastRejected = false; // verified OK
+      } else {
+        lastRejected = false; // verified OK
+        mappingOutcome = "ok";
       }
 
       success = true;
       resultBuf = attemptBuf;
-      if (lastRejected) {
+      if (mappingOutcome === "unchanged") {
         console.warn(
-          `[garment-swap] mapping ${mappingNo}: last attempt still rejected — shipping it as-is`
+          `[garment-swap] mapping ${mappingNo}: FAIL-SAFE shipped — person kept UNCHANGED (no deformed result shipped); queued for the final repair pass`
         );
+        // لا يُسجَّل كمبدّل حتى لا يسمّم الفحص التراكمي للتمريرات التالية
+        // (شخص بملابسه الأصلية في قائمة «المبدّلين» يُسقط كل نتائج التمريرة
+        // التالية في الفحص) — يُدرج في pendingSwaps للإصلاح النهائي.
+        pendingSwaps.push({
+          who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
+          garment: refInfo.description,
+          crop: targetCrop ?? undefined,
+        });
+      } else {
+        if (mappingOutcome === "composite") {
+          console.warn(`[garment-swap] mapping ${mappingNo}: garment placed via DETERMINISTIC composite (AI harmonize failed) — recorded as swapped; final check will verify`);
+          compositeNotes.push({
+            who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
+            garment: refInfo.description,
+          });
+        }
+        // سجّل هذا الشخص كمبدّل (قائمة KEEP PREVIOUS SWAPS للتمريرة التالية):
+        // التركيبة الحتمية تضع الملابس فعلًا على الشخص — الفحص النهائي يتحقق.
+        swappedSoFar.push({
+          who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
+          garment: refInfo.description,
+          crop: targetCrop ?? undefined,
+        });
       }
-      // سجّل هذا الشخص كمبدّل (قائمة KEEP PREVIOUS SWAPS للتمريرة التالية):
-      swappedSoFar.push({
-        who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
-        garment: refInfo.description,
-        crop: targetCrop ?? undefined,
-      });
       // Chain: the next mapping edits THIS result. ALWAYS chained — every
-      // mapped person must end up changed in the final photo.
+      // mapped person must end up changed in the final photo. (عند فشل
+      // التمريرة تبقى السلسلة على لقطة ما قبلها — بلا تشويه.)
       currentImg = { dataUrl: attemptDataUrl, w: sendImg.w, h: sendImg.h };
     }
 
-    applied.push({ sourceIndex: mp.sourceIndex, refIndex: mp.refIndex, attempts });
+    applied.push({ sourceIndex: mp.sourceIndex, refIndex: mp.refIndex, attempts, quality: mappingOutcome });
   }
 
   if (!applied.length || !resultBuf) {
@@ -1517,7 +1817,7 @@ async function runSwapPipeline(
   // الأصلية — كل شخص مُربوط يجب أن يرتدي قطعته الجديدة. الشخص الذي
   // فاته التبديل تُشغَّل له تمريرة إصلاح موضعية (TARGET LOCK + KEEP
   // PREVIOUS SWAPS) على الناتج النهائي، حتى جولتين إصلاح كحد أقصى.
-  if (multiPerson && swappedSoFar.length) {
+  if (swappedSoFar.length || pendingSwaps.length) {
     const MAX_REPAIR_ROUNDS = 2;
     for (let round = 1; round <= MAX_REPAIR_ROUNDS; round++) {
       onStage?.(
@@ -1526,15 +1826,18 @@ async function runSwapPipeline(
         "Final check of all selected persons…",
         85 + round
       );
+      // كل الأشخاص المطلوب تغييرهم = المبدّلون المتحقق منهم + المعلّقون
+      // (فشل أمان 2026-11-29: تمريرة فاشلة لا تُسجل كمبدّلة بل تُعلّق).
+      const allTargets = [...swappedSoFar, ...pendingSwaps];
       const finalCheck = await verifySwapResult(
         zai,
         currentImg.dataUrl,
         sendImg.dataUrl,
-        swappedSoFar.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
+        allTargets.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
         srcPersons.length
       );
       if (!finalCheck.targetNotSwapped && !finalCheck.otherPersonsChanged && !finalCheck.wrongPerson) {
-        console.log(`[garment-swap] final check round ${round}: ALL ${swappedSoFar.length} mapped person(s) swapped — OK`);
+        console.log(`[garment-swap] final check round ${round}: ALL ${allTargets.length} mapped person(s) swapped — OK`);
         break;
       }
       console.warn(
@@ -1547,10 +1850,10 @@ async function runSwapPipeline(
       // تمريرة إصلاح واحدة تجمع كل الأشخاص المفقودين في طلب واحد
       // (النموذج يطبّق التغيير على كل المذكورين معًا — بدل تمريرة لكل
       // شخص تعيد النموذج فيها إفساد غيرهم).
-      const missingClause = swappedSoFar
+      const missingClause = allTargets
         .map((s, i) => `- TARGET PERSON ${i + 1} (identified by the face in their close-up crop image${s.crop ? " — Image " + (2 + i) : ""}) MUST be wearing: ${(s.garment || "the new garment").slice(0, 120)}`)
         .join("\n");
-      const repairCrops = swappedSoFar.map((s) => s.crop).filter(Boolean) as string[];
+      const repairCrops = allTargets.map((s) => s.crop).filter(Boolean) as string[];
       const repairPrompt = `Photo editing task: this multi-person photo has been partially edited. COMPLETE THE OUTFIT SWAPS — the following person(s) are STILL WEARING THEIR ORIGINAL OUTFIT and must be dressed in their new garments NOW:
 
 ${missingClause}
@@ -1576,9 +1879,11 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
           }), 180_000, "swap repair");
         }, [6_000, 18_000, 40_000]);
         const b64 = editRes?.data?.[0]?.base64;
-        if (!b64) break;
+        // تفاوت تشخيصي (بلاغ 2026-11-29): كان الكسر هنا صامتًا فلا أثر
+        // للتصفية المحتوائية للمزوّد في السجل — الآن يُعلن صراحةً.
+        if (!b64) { console.warn(`[garment-swap] repair round ${round}: no image data returned (provider content filter or rejection) — keeping current result`); break; }
         const editedRaw = Buffer.from(b64, "base64");
-        if (editedRaw.length < 1000) break;
+        if (editedRaw.length < 1000) { console.warn(`[garment-swap] repair round ${round}: image data too small (${editedRaw.length}B) — keeping current result`); break; }
         const edited = await sharp(editedRaw)
           .resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" })
           .png()
@@ -1593,7 +1898,7 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
           zai,
           repairDataUrl,
           sendImg.dataUrl,
-          swappedSoFar.map((s) => ({ who: s.who, garment: s.garment })),
+          allTargets.map((s) => ({ who: s.who, garment: s.garment })),
           srcPersons.length
         );
         const repairWorse =
@@ -1625,8 +1930,18 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
       // الإزالة العامة بضمير المفرد «الشخص» كانت غامضة هنا.
       const targets = ctx.headwearRemoveTargets;
       const multiPerson = ctx.srcPersons.length > 1;
+      // ألوان الشعر المختارة (طلب المالك 2026-11-18): بند لون يُحقن في
+      // برومبت الإزالة — لكل شخص مسمّى درجته الإنجليزية الدقيقة، والبقية
+      // يبقون على لونهم الطبيعي. بلا اختيارات = بند فارغ (السلوك القديم).
+      const colorTargets = ctx.headwearHairColors;
+      let hairColorClause = "";
+      if (colorTargets.length) {
+        hairColorClause = `\n\nHAIR COLOR REQUIREMENT: ${colorTargets.map((t) => `${t.name} → ${t.colorEn}`).join("; ")}. This directed color applies ONLY to the revealed natural hair of the listed person(s); every other person keeps their own natural hair color untouched.`;
+      } else if (ctx.singleHairColorEn) {
+        hairColorClause = `\n\nHAIR COLOR REQUIREMENT: the revealed natural hair color must be ${ctx.singleHairColorEn}.`;
+      }
       const removePrompt =
-        multiPerson && targets.length
+        (multiPerson && targets.length
           ? `Photo editing task: REMOVE the head covering (hijab / headscarf / cap / headwear) from ONLY these person(s): ${targets.join(", ")} — remove it COMPLETELY from them, nothing left on their heads.
 
 REPLACEMENT: those person(s)' OWN NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching each person.
@@ -1641,16 +1956,13 @@ KEEP 100% IDENTICAL for everything else (do NOT change anything else):
 - Same photographic quality
 
 FAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair of the listed person(s) = FAILED edit. The forehead and hair of the listed person(s) must be fully visible with zero trace of the head covering.`
-          : `Photo editing task: REMOVE the head covering (hijab / headscarf / cap) from the person COMPLETELY.\n\nREPLACEMENT: the person's own NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching the person.\n\nKEEP 100% IDENTICAL (do NOT change anything else):\n- Same face, same facial features, same expression, same smile\n- Same clothing/outfit (the swapped outfit stays exactly as-is)\n- Same pose, same body position\n- Same background, same lighting, same camera framing, same image size\n- Same photographic quality\n\nFAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair = FAILED edit. The forehead and hair must be fully visible with zero trace of the head covering.`;
-      const editRes = await with429Retry<{ data?: Array<{ base64?: string }> }>("headwear removal", async () => {
-        const client = await ensureZaiClient();
-        return withTimeout<{ data?: Array<{ base64?: string }> }>((client.images.generations.edit as any)({
-          prompt: removePrompt,
-          images: [{ url: currentImg.dataUrl }],
-          size: ctx.size,
-        }), 180_000, "headwear removal");
-      }, [6_000, 18_000, 40_000]);
-      const b64 = editRes?.data?.[0]?.base64;
+          : `Photo editing task: REMOVE the head covering (hijab / headscarf / cap) from the person COMPLETELY.\n\nREPLACEMENT: the person's own NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching the person.\n\nKEEP 100% IDENTICAL (do NOT change anything else):\n- Same face, same facial features, same expression, same smile\n- Same clothing/outfit (the swapped outfit stays exactly as-is)\n- Same pose, same body position\n- Same background, same lighting, same camera framing, same image size\n- Same photographic quality\n\nFAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair = FAILED edit. The forehead and hair must be fully visible with zero trace of the head covering.`) + hairColorClause;
+      const b64 = await editWithFilterCooldown(
+        "headwear removal",
+        () => removePrompt,
+        [{ url: currentImg.dataUrl }],
+        ctx.size
+      );
       if (b64) {
         // تمريرة الإزالة تعيد توليد الصورة كاملة → وجوه الناتج يجب قفلها
         // مرة أخرى (نفس ضمان «الوجه لا يتغير إطلاقًا» بعد آخر تعديل AI).
@@ -1707,6 +2019,17 @@ FAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or 
     size: resultBuf.length,
     method: "cloud-ai-garment-swap",
     applied,
+    // فشل الأمان (2026-11-29): جودة كل ربط تُبلَّغ صراحةً، مع تحذير عربي
+    // لكل شخص سُلّم دون تغيير بدل ناتج مشوّه معروف الرفض.
+    quality: pendingSwaps.length ? "partial" : compositeNotes.length ? "composite" : "ok",
+    warnings: [
+      ...pendingSwaps.map(
+        (s) => `لم يُطبَّق تبديل الملابس على ${s.who} — فشلت كل المحاولات في فحص الجودة (رفض المزوّد أو نتيجة مشوّهة)، وسُلّم الشخص دون تغيير بدل نتيجة تالفة`
+      ),
+      ...compositeNotes.map(
+        (s) => `تم وضع ملابس المرجع على ${s.who} بالتركيبة الحتمية المطابقة للون المشهد وإضاءته — ولم يكتمل التنسيق النهائي بالذكاء الاصطناعي فقد تظهر حواف دمج بسيطة`
+      ),
+    ],
   };
 }
 

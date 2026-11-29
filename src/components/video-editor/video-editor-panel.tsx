@@ -2600,17 +2600,16 @@ function VideoSwapService({
           )}
 
           {/* أدوات الشعر والغطاء على صورة المرجع — طلب المالك 2026-11-28
-              (الأدوات الأربع في جميع صفحات المشروع) */}
-          {refUrl && refPath && (
-            <HairTools
-              imagePath={refPath}
-              onApplied={(r) => {
-                setRefUrl(r.url);
-                setRefPath(r.path || refPath);
-              }}
-              targetLabel={isAr ? "الصورة المرجع في محرر الفيديو" : "video reference image"}
-            />
-          )}
+              (الأدوات الأربع في جميع صفحات المشروع). تظهر دائماً (معطّلة
+              حتى تُرفع صورة المرجع). */}
+          <HairTools
+            imagePath={refPath || null}
+            onApplied={(r) => {
+              setRefUrl(r.url);
+              setRefPath(r.path || refPath);
+            }}
+            targetLabel={isAr ? "الصورة المرجع في محرر الفيديو" : "video reference image"}
+          />
         </div>
 
         {/* ---- Step 3: mapping ---- */}

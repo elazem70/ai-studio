@@ -28,6 +28,7 @@ import {
 import { useUIStore } from "@/stores/ui-store";
 import { useImageStore, type StudioSnapshot } from "@/stores/image-store";
 import { HairTools } from "@/components/shared/hair-tools";
+import { useI18n } from "@/lib/i18n";
 
 const ADMIN_TABS = ["modelManager", "agents", "system", "developer", "users"];
 
@@ -58,8 +59,14 @@ export default function Home() {
   }, [authUser, activeTab, setActiveTab]);
 
   const restoreStudioSnapshot = useImageStore((s) => s.restoreStudioSnapshot);
-  // أدوات الشعر والغطاء تعمل على الصورة المصدر في الاستوديو (طلب المالك
-  // 2026-11-28: الأدوات الأربع في جميع صفحات المشروع)
+  const locale = useI18n((s) => s.locale);
+  const isAr = locale === "ar";
+  // أدوات الشعر والغطاء — سطر لكل مرجع + سطر للمصدر (طلب المالك 2026-11-29:
+  // «سطر واحد بعرض الشاشة تحت شريط ملابس مرجع، وعند وجود أكثر من مرجع
+  // سطر واحد تحت كل مرجع للتعديل على شعر وغطاء كل مرجع منفردًا»)
+  const garmentList = useImageStore((s) => s.garmentList);
+  const setGarmentList = useImageStore((s) => s.setGarmentList);
+  // سطر «المصدر»: أدوات الشعر تعمل على الصورة المصدر في الاستوديو
   const studioSource = useImageStore((s) => s.source);
   const setStudioSource = useImageStore((s) => s.setSource);
   useEffect(() => {
@@ -90,15 +97,32 @@ export default function Home() {
               <ResultsPanel />
             </div>
             <GarmentMappingCard />
-            {/* أدوات الشعر والغطاء — في عمود الصورة المصدر (طلب 2026-11-28) */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* أدوات الشعر والغطاء — سطر واحد بعرض الشاشة تحت شريط ملابس
+                مرجع: سطر لكل مرجع لتعديل شعره وغطائه منفردًا + سطر للمصدر */}
+            <div className="flex flex-col gap-2">
+              {garmentList.map((g, i) => (
+                <HairTools
+                  key={`${g.path}-${i}`}
+                  imagePath={g.path || null}
+                  thumbUrl={g.url}
+                  targetLabel={isAr ? `مرجع ${i + 1}` : `Reference ${i + 1}`}
+                  onApplied={(r) => {
+                    const next = garmentList.map((gg, gi) =>
+                      gi === i
+                        ? { ...gg, url: r.url, path: r.path || gg.path, width: r.width, height: r.height }
+                        : gg
+                    );
+                    setGarmentList(next, i);
+                  }}
+                />
+              ))}
               <HairTools
-                imagePath={studioSource?.path}
+                imagePath={studioSource?.path || null}
+                targetLabel={isAr ? "المصدر" : "Source"}
                 onApplied={(r) => {
                   if (!studioSource) return;
                   setStudioSource({ ...studioSource, url: r.url, path: r.path || studioSource.path, width: r.width, height: r.height });
                 }}
-                targetLabel="الصورة المصدر في الاستوديو"
               />
             </div>
             <ControlBar />

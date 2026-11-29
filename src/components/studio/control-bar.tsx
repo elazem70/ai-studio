@@ -27,6 +27,7 @@ import { ProjectSaveDialog } from "@/components/projects/project-save-dialog";
 import { TargetSelector } from "@/components/shared/target-selector";
 import { EnhancePromptButton } from "@/components/shared/enhance-prompt-button";
 import { useGarmentMappingStore } from "@/stores/garment-mapping-store";
+import { postWithHeadwearConfirm } from "@/lib/headwear-client";
 import { Link2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -116,27 +117,39 @@ export function ControlBar() {
       // kills such long connections and the UI showed a false failure while
       // the server actually succeeded. So: start a background job (returns a
       // jobId in <1s), then poll its status with short-lived requests.
-      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا سؤال
-      // غطاء الرأس ولا بوابات — الخط القديم هو المرجع المعتمد.
-      const res = await fetch("/api/images/garment-swap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourcePath: source.path || source.url,
-          // MULTI-REFERENCE: every mapping row points at its own image.
-          garmentPaths: refImgs.map((g) => g.path || g.url),
-          garmentPath: refImgs[0]?.path || refImgs[0]?.url, // legacy compat
-          mappings: mp.mappings.map((m) => ({
-            sourceIndex: m.sourceIndex,
-            refIndex: m.refIndex,
-            refImage: m.refImage ?? 0,
-          })),
-          // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
-          numResults: getEffectiveSettings(settings).numResults,
-          async: true,
-        }),
-      });
-      const d = await res.json().catch(() => ({}));
+      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا بوابات.
+      // إصلاح 2026-11-29 «فشل تبديل الملابس» الصامت: الخادم يرجع سؤال غطاء
+      // الرأس {needsConfirmation:true} بلا jobId عندما يرصد غطاء على شخص
+      // المصدر والمرجع بلا غطاء — كانت الواجهة تُظهر فشلًا كاذبًا فورًا
+      // والمهمة لا تبدأ أصلًا (صفر سجلات على الخادم). الآن نفس مساعد السؤال
+      // الموحّد (نافذة داخل التطبيق + لون الشعر لكل مربع) يجيب ثم يعيد
+      // الإرسال بـ keepHeadwear/hairColors فتبدأ المهمة فعلًا.
+      const swapBody = {
+        sourcePath: source.path || source.url,
+        // MULTI-REFERENCE: every mapping row points at its own image.
+        garmentPaths: refImgs.map((g) => g.path || g.url),
+        garmentPath: refImgs[0]?.path || refImgs[0]?.url, // legacy compat
+        mappings: mp.mappings.map((m) => ({
+          sourceIndex: m.sourceIndex,
+          refIndex: m.refIndex,
+          refImage: m.refImage ?? 0,
+        })),
+        // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
+        numResults: getEffectiveSettings(settings).numResults,
+        async: true,
+      };
+      const confirmFlow = await postWithHeadwearConfirm("/api/images/garment-swap", swapBody);
+      if (!confirmFlow) {
+        // المالك أجاب «إلغاء» في نافذة غطاء الرأس — إيقاف نظيف بلا فشل كاذب.
+        cancel();
+        toast({
+          title: locale === "ar" ? "أُلغيت العملية" : "Operation cancelled",
+          description: locale === "ar" ? "لم يبدأ التبديل — أعد التوليد وقتما تشاء." : "Swap not started — generate again anytime.",
+        });
+        return;
+      }
+      const res = confirmFlow.r;
+      const d = confirmFlow.d;
       if (!res.ok || !d?.jobId) {
         /* 429 بثلاث نكهات (بلاغ «احتساب الحصص» 2026-11-17): busyWith =
          * المهمة السابقة تزال تعمل. مقيّد/مشغول = ضغط لحظي مؤقت لا فشل
@@ -306,7 +319,7 @@ export function ControlBar() {
         variant: "destructive",
       });
     }
-  }, [source, startGen, updateStep, setResults, complete, setError, pushStudioHistory, toast, locale, settings]);
+  }, [source, startGen, updateStep, setResults, complete, setError, cancel, pushStudioHistory, toast, locale, settings]);
 
   // يقبل وصفًا محسّنًا مباشرًا من محسّن الطلب (وضع التنفيذ الفوري عبر حدث studio:generate)
   const handleGenerate = useCallback(async (garmentDescOverride?: string) => {

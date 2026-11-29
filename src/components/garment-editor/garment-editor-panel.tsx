@@ -43,6 +43,7 @@ import { SaveButton } from "@/components/shared/save-button";
 import { EnhanceButton } from "@/components/shared/enhance-button";
 import { EnhanceQualityButtons } from "@/components/shared/enhance-quality-buttons";
 import { ProgressIndicator } from "@/components/shared/progress-indicator";
+import { postWithHeadwearConfirm } from "@/lib/headwear-client";
 
 /**
  * Local result for the Garment Editor.
@@ -862,23 +863,22 @@ export function GarmentEditorPanel() {
 
       {/* أدوات الشعر والغطاء — طلب المالك 2026-11-28 (الأدوات الأربع في جميع
           صفحات المشروع): تعمل على صورة المصدر للتبويب الفرعي المحدد وتكتب
-          النتيجة في المربع الصحيح (استوديو / أدوات الصورة / تبديل الوجه). */}
-      {source?.path && (
-        <HairTools
-          imagePath={source.path}
-          onApplied={(r) => {
-            const updated: UploadedImage = { ...source, url: r.url, path: r.path || source.path, width: r.width, height: r.height };
-            if (garmentSourceTab === "imageTools") setImageToolsImage(updated);
-            else if (garmentSourceTab === "faceSwap") {
-              // في تبويب تبديل الوجه قد يكون المعروض هو النتيجة لا المصدر
-              if (faceSwapResult && source.id === faceSwapResult.id) setFaceSwapResult(updated);
-              else setFaceSwapSource(updated);
-            }
-            else setStudioSource(updated);
-          }}
-          targetLabel={garmentSourceTab === "studio" ? "مصدر الاستوديو" : garmentSourceTab === "imageTools" ? "صورة أدوات الصورة" : "صورة تبديل الوجه"}
-        />
-      )}
+          النتيجة في المربع الصحيح. تظهر دائماً (معطّلة بلا صورة). */}
+      <HairTools
+        imagePath={source?.path || null}
+        onApplied={(r) => {
+          if (!source) return;
+          const updated: UploadedImage = { ...source, url: r.url, path: r.path || source.path, width: r.width, height: r.height };
+          if (garmentSourceTab === "imageTools") setImageToolsImage(updated);
+          else if (garmentSourceTab === "faceSwap") {
+            // في تبويب تبديل الوجه قد يكون المعروض هو النتيجة لا المصدر
+            if (faceSwapResult && source.id === faceSwapResult.id) setFaceSwapResult(updated);
+            else setFaceSwapSource(updated);
+          }
+          else setStudioSource(updated);
+        }}
+        targetLabel={garmentSourceTab === "studio" ? "مصدر الاستوديو" : garmentSourceTab === "imageTools" ? "صورة أدوات الصورة" : "صورة تبديل الوجه"}
+      />
 
       <div className="grid md:grid-cols-2 gap-3">
         {/* === Filters Card — apply visual filters to the source image === */}
@@ -1802,21 +1802,31 @@ function GarmentSwapFromRef({
     // وضع غير متزامن + استقصاء (نفس تدفق شريط التحكم): المهمة تعمل في
     // الخلفية فلا يقتلها مهلة الوكيل، والتقدم يظهر حيًا أثناء العمل.
     try {
-      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا سؤال
-      // غطاء الرأس ولا بوابات — الخط القديم هو المرجع المعتمد.
-      const r = await fetch("/api/images/garment-swap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          // الصورة المفعّلة بالدائرة هي من يُبدَّل عليها الملابس:
-          // النتيجة عند تفعيل دائرة النتيجة، وإلا صورة المصدر
-          sourcePath: resultActive && result ? result.url : (source!.path || source!.url),
-          garmentPath: reference.path || reference.url,
-          mappings,
-          async: true,
-        }),
-      });
-      const d = await r.json().catch(() => ({}));
+      // عاد التدفق القديم المجرّب (نسخة 2026-11-08): POST مباشر بلا بوابات.
+      // إصلاح 2026-11-29 «فشل تبديل الملابس» الصامت: الخادم يرجع سؤال غطاء
+      // الرأس {needsConfirmation:true} بلا jobId عندما يكون شخص المصدر
+      // مغطّى والمرجع بلا غطاء — كانت الواجهة تُظهر فشلًا كاذبًا فورًا
+      // والمهمة لا تبدأ أصلًا. الآن مساعد السؤال الموحّد (نافذة داخل
+      // التطبيق + لون الشعر) يجيب ثم يعيد الإرسال فتبدأ المهمة فعلًا.
+      const swapBody = {
+        // الصورة المفعّلة بالدائرة هي من يُبدَّل عليها الملابس:
+        // النتيجة عند تفعيل دائرة النتيجة، وإلا صورة المصدر
+        sourcePath: resultActive && result ? result.url : (source!.path || source!.url),
+        garmentPath: reference.path || reference.url,
+        mappings,
+        async: true,
+      };
+      const confirmFlow = await postWithHeadwearConfirm("/api/images/garment-swap", swapBody);
+      if (!confirmFlow) {
+        // المالك أجاب «إلغاء» في نافذة غطاء الرأس — إيقاف نظيف بلا فشل كاذب.
+        toast({
+          title: isAr ? "أُلغيت العملية" : "Operation cancelled",
+          description: isAr ? "لم يبدأ التبديل — أعد المحاولة وقتما تشاء." : "Swap not started — retry anytime.",
+        });
+        return;
+      }
+      const r = confirmFlow.r;
+      const d = confirmFlow.d;
       if (!r.ok || !d?.jobId) {
         // 429 انشغال = المهمة السابقة لا تزال تعمل في الخلفية — هذا ليس فشلًا
         // (كان يظهر «فشل تبديل الملابس» والعملية مستمرة فعلًا وتُسلم نتائجها)
