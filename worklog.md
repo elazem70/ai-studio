@@ -1070,3 +1070,13 @@ Stage Summary:
 - وسم v6.2.10 مرفوع + Release: https://github.com/elazem70/ai-studio/releases/tag/v6.2.10 — package.json البعيد يؤكد 6.2.10.
 - الحزمة الأوفلاين حُدّثت: download/ai-studio-clean-backup.bundle (2.1M).
 - إصلاح أثناء العمل: خطأ fi زائد في post-commit hook بعد التعديل (bash -n للتحقق) + مزامنة النسخة المصدر.
+
+## 2026-12-03 — اعتماد نظام نزع غطاء الراس من ملف 2026-11-20 وحذف الطريقة الحالية المزدوجة
+- بلاغ المالك: «الرسالة مزدوجة» — نظام الملف (نافذة التأكيد الذاتية HeadwearConfirmDialog + postWithHeadwearConfirm) موجود، وفوقه أُضيف 2026-11-28 مكوّن HairTools صريح مكرر مرتين في page.tsx ومرصوص في 5 لوحات أخرى + مسار /api/images/headwear-hair.
+- قرار المالك: اعتماد نظام الملف في جميع الصفحات وربطه بجميع الخدمات، وحذف الطريقة الحالية.
+- الحذف (820 سطرًا): hair-tools.tsx (222) + headwear-hair/route.ts (304) + hair-options.ts (56) + test-hair-tools.mjs (117) + كل مواضع HairTools في page.tsx، garment-editor-panel، image-tools-panel، content-composer-panel، face-swap-panel، video-editor-panel. page.tsx وcontent-composer وface-swap وvideo-editor عادت مطابقة حرفيًا لنسخة الملف.
+- المحفوظ بعناية (أحدث من الملف): إصلاحا 2026-11-29 في control-bar وgarment-editor (postWithHeadwearConfirm للتدفق القديم لتبديل الملابس — كان فشلًا كاذبًا صامتًا) + تحسين toast التحذير في image-tools + بوابة garment-swap.
+- النتيجة: نظام واحد موحّد = كشف VLM آلي (headwear.ts مع ذاكرة TTL) + نافذة تأكيد واحدة مثبتة في page.tsx تغطي كل التبويبات + 12 خدمة مبوّبة (agent-edit، enhance، colorize، restore، face-retouch، change/remove-background، remove-object وصفياً، style/age-transform، compose-agent، garment-swap) — كل مواضع الاستدعاء عبر postWithHeadwearConfirm (الفرشاة اليدوية local inpaint قبل البوابة بلا حاجة).
+- rebuild: build_rc=0، p3000_newpid=4799، الخدمات الثلاث 200. /api/images/headwear-hair الآن 404.
+- اختبار حي: test-headwear-gate.cjs → PASSED (كشف hijab آليًا → needsConfirmation بسؤال عربي → keepHeadwear=true انطلقت المهمة task-1796227846794-mr1pvb).
+- إصلاح بيئي: الريموت origin أُسقط بإعادة التدوير → أُعيد ربطه بالتوكن؛ صور upload/ وvar/uploads أُخرجت من الفهرس قبل الالتزام.

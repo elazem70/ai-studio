@@ -38,7 +38,6 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { TargetSelector } from "@/components/shared/target-selector";
-import { HairTools } from "@/components/shared/hair-tools";
 import { SaveButton } from "@/components/shared/save-button";
 import { EnhanceButton } from "@/components/shared/enhance-button";
 import { EnhanceQualityButtons } from "@/components/shared/enhance-quality-buttons";
@@ -860,25 +859,6 @@ export function GarmentEditorPanel() {
           )}
         </CardContent>
       </Card>
-
-      {/* أدوات الشعر والغطاء — طلب المالك 2026-11-28 (الأدوات الأربع في جميع
-          صفحات المشروع): تعمل على صورة المصدر للتبويب الفرعي المحدد وتكتب
-          النتيجة في المربع الصحيح. تظهر دائماً (معطّلة بلا صورة). */}
-      <HairTools
-        imagePath={source?.path || null}
-        onApplied={(r) => {
-          if (!source) return;
-          const updated: UploadedImage = { ...source, url: r.url, path: r.path || source.path, width: r.width, height: r.height };
-          if (garmentSourceTab === "imageTools") setImageToolsImage(updated);
-          else if (garmentSourceTab === "faceSwap") {
-            // في تبويب تبديل الوجه قد يكون المعروض هو النتيجة لا المصدر
-            if (faceSwapResult && source.id === faceSwapResult.id) setFaceSwapResult(updated);
-            else setFaceSwapSource(updated);
-          }
-          else setStudioSource(updated);
-        }}
-        targetLabel={garmentSourceTab === "studio" ? "مصدر الاستوديو" : garmentSourceTab === "imageTools" ? "صورة أدوات الصورة" : "صورة تبديل الوجه"}
-      />
 
       <div className="grid md:grid-cols-2 gap-3">
         {/* === Filters Card — apply visual filters to the source image === */}

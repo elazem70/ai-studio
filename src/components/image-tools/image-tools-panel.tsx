@@ -16,7 +16,6 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
-import { HairTools } from "@/components/shared/hair-tools";
 import { ZoomIn, ZoomOut, Palette, Wand2, Maximize, Loader2, Sparkles, Box, Brush, Pencil, Grid3x3, Layers, Sun, Droplet, Expand, UploadCloud, RotateCw, Trash2, Undo2, Redo2, X, Crop, FlipHorizontal, FlipVertical, Focus, CloudFog, Sliders, Eraser, Stamp, ImageIcon, Scissors, Save, Download, ExternalLink, Users, ArrowRight, Clock, Zap, CheckCircle2 } from "lucide-react";
 import { TargetSelector } from "@/components/shared/target-selector";
 import { SaveButton } from "@/components/shared/save-button";
@@ -308,9 +307,6 @@ export function ImageToolsPanel() {
   const [bgColor, setBgColor] = useState("#1a1a2e");
   const [bgCat, setBgCat] = useState("nature");
   const [bgName, setBgName] = useState("forest");
-  // نزع غطاء الرأس + لون الشعر + طول الشعر + قصة الشعر (الأدوات الأربع):
-  // صارت في المكوّن الموحّد HairTools — طلب المالك 2026-11-28 (في جميع
-  // صفحات المشروع) والبطاقتان القديمتان أُزيلتا من هنا.
   const [cropLeft, setCropLeft] = useState(0);
   const [cropTop, setCropTop] = useState(0);
   const [cropW, setCropW] = useState(300);
@@ -1095,9 +1091,6 @@ export function ImageToolsPanel() {
               </Button>
             </CardContent>
           </Card>
-
-          {/* الأدوات الأربع الموحّدة: نزع غطاء الرأس + لون الشعر + طول الشعر + قصة الشعر (طلب المالك 2026-11-28) */}
-          <HairTools imagePath={image?.path} onApplied={(r) => updateImage({ url: r.url, path: r.path || "", width: r.width, height: r.height })} targetLabel={locale === "ar" ? "الصورة المفتوحة في أدوات الصورة" : "the image open in Image Tools"} />
 
           {/* CROP — interactive overlay */}
           <Card className="studio-panel border-panel-border"><CardHeader className="py-2"><CardTitle className="text-xs flex items-center gap-2"><Crop className="h-4 w-4" style={{ color: "var(--accent-cyan)" }} />{locale === "ar" ? "اقتصاص" : "Crop"}</CardTitle></CardHeader><CardContent className="space-y-2">
