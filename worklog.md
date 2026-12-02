@@ -1032,3 +1032,20 @@ Stage Summary:
 - enhance بورتريه 1280×1856 → كانفس `720×1440` + method ai-enhance-then-sharp-hd (22s).
 - enhance عرضية 1280×882 (حالة المالك) → كانفس `1344×768` + AI نجح (75s بعد رفض سابق — عشوائية المرشّح مؤكدة بالسجل).
 - face-swap /swap حقيقي 200/ok في 17.2s.
+
+## 2026-11-29 18:47 — رفع نسخة على GitHub (تحضير كامل + جدار التوكن)
+- فحص: مستودع git محلي سليم (آخر التزام 66014e3 يشمل إصلاحات هذا اليوم)، شجرة نظيفة عدا upload/ غير المتتبَّع (71MB صور المالك — تُستبعد عن قصد).
+- `verify-canonical.sh` → OK (16 ملفًا حرجًا حاضرًا).
+- `gh-prepare-staging.sh` (MODE fresh) → شجرة نضيف 18MB في /home/z/.gh-staging، التزام 235bd07، 654 ملفًا:
+  تنقية الأسرار (sessions+LogEntry من db، .env لمجرد DATABASE_URL نسبي)، لا صور/نماذج/رفعات.
+- تأكيد أن إصلاحات الجلسة داخل شجرة GitHub: CONTENT_FILTER_COOLDOWN_MS (ai-image-edit)، port_pid (rebuild-restart)، width/height (sharpen/blur/filters).
+- حزمة أوفلاين احتياطية: download/ai-studio-clean-backup.bundle (10.9MB).
+- **جدار**: توكن GitHub مفقود (data/.gh-token فارغ 0B — مُسوح في إعادة تدوير البيئة؛ لا GH_TOKEN ولا GITHUB_TOKEN في .env).
+  عند وصول التوكن: `bash scripts/gh-run-chain.sh <TOKEN> elazem26/ai-studio` — الهدف المستودع العام للمالك (one-click Codespaces).
+
+## 2026-11-30 08:38 — تحديث ما بعد إعادة التدوير: إعادة بناء شجرة GitHub بالكامل
+- اكتشاف: إعادة التدوير مسحت /home/z/.gh-staging وdownload/ بالكامل (خارج نطاق حفظ المشروع).
+- التزامات جديدة: efefceb (worklog) + 2036fef (restore exec modes) — tag v8.4.0 على HEAD.
+- إعادة بناء الشجرة: التزام 1ccf7c5، 646 ملفًا، تنقية سليمة، إصلاحات الجلسة داخلها (cooldown/port_pid/width-height).
+- الحزمة الاحتياطية أُعيد توليدها: download/ai-studio-clean-backup.bundle (2.1MB، complete history).
+- hook الإصدار يفشل بدفع الوسم: لا origin على المستودع الرئيسي — متوقع، الدفع الفعلي يتم من شجرة staging عند وصول التوكن.
