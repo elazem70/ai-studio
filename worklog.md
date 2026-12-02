@@ -1049,3 +1049,14 @@ Stage Summary:
 - إعادة بناء الشجرة: التزام 1ccf7c5، 646 ملفًا، تنقية سليمة، إصلاحات الجلسة داخلها (cooldown/port_pid/width-height).
 - الحزمة الاحتياطية أُعيد توليدها: download/ai-studio-clean-backup.bundle (2.1MB، complete history).
 - hook الإصدار يفشل بدفع الوسم: لا origin على المستودع الرئيسي — متوقع، الدفع الفعلي يتم من شجرة staging عند وصول التوكن.
+
+## 2026-11-30 — قراءة رابط chat.z.ai (جلب وتشغيل مشروع API) + إضافة ما هو أفضل دون إضرار
+- التحليل: الرابط = جلسة أخرى استعادت «الطريقة المرجعية لتبديل الملابس» (route.ts كامل 1104 سطرًا + /garment/composite) ودفعتها 89f88ab v6.2.10 إلى elazem26/ai-studio-full-backup (عام — جلبته tarball بلا توكن).
+- المقارنة الحرفية: نسختنا المحلية (8.4.0، route.ts 2143 سطرًا) **أبوم** من المرجع — كل دواله الـ17 موجودة (with429Retry، extractGarmentOnWhite، verifySwapResult، compositeGarment…) فوقها زيادات محلية (restoreFaces، cropTargetPerson، بوابة الغطاء، ألوان الشعر). مسارات server.py متطابقة تمامًا.
+- المضاف فعليًا (3):
+  1) جسر tasks↔mappings في parseSwapParams (من المرجع حرفيًا) — إضافة خالصة.
+  2) scripts/test-multi-scenarios.mjs (عدة الاختبار المرجعية 219 سطرًا) — مكيّفة: REVIEW_DIR→data/review-rounds، وللحالة D برومبت بديل إن لم توجد صورة المالك الحقيقية.
+  3) src/app/api/prompt/enhance/route.ts («محسّن الطلب» 234 سطرًا) — حرفي، تبعياته موجودة ومتطابقة (free-llm IDENTICAL).
+- الاختبار الحقيقي: الجولة المرجعية كاملة على مشروعنا: A pass، B pass، C pass (جولة 2 بعد فشل صادق في جولة 1 — سلّم التصعيد يعمل)، D pass. حكم VLM مستقل. prompt/enhance: ok=true، provider=zai، النص الحرفي «مبروك يا سارة» محفوظ.
+- المرفوض بوعي: src/lib/unrestricted-edit.ts وأخواتها (e2e_no_restrictions، test-unrestricted-edit) = طبقة تجاوز متعمدة لفلتر محتوى المزوّد 1301 بتحوير بصمة الصورة (مرآة/ضباب/قص) — مخالف لحدود الأمان؛ نستخدم المسار الصادق (تهدئة وإعادة محاولة). أيضًا: garment-pipeline/task-client/provider-size (كود ميت لمعمارة قديمة)، rewrite-history-purge-media.sh (مُخرِّب للتاريخ)، bump-version.mjs (تعارض مع hook الإصدار)، عائلة head-transplant (مخالفة لحدود الأمان)، judge-round7/مراجعات الجولة 7 (أدلة جولة محددة).
+- rebuild نظيف: build_rc=0، p3000_newpid=2721، الخدمات الثلاث 200.

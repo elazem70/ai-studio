@@ -1031,7 +1031,14 @@ function parseSwapParams(body: any): { params?: SwapParams; error?: string; mess
     : [];
   const legacyPath: string = body?.garmentPath || body?.refPath;
   const garmentPaths = (rawPaths.length ? rawPaths : legacyPath ? [legacyPath] : []).slice(0, 6);
-  const rawMappings = Array.isArray(body?.mappings) ? body.mappings : [];
+  // جسر توافق مرجعي (من نسخة الاستعادة 89f88ab): بعض العملاء — مثل عدة
+  // اختبار test-multi-scenarios.mjs — ترسل `tasks` ({sourceIndex, refImage,
+  // refIndex} لكل شخص) — نفس شكل `mappings` حرفيًا، فيُقبول الاسمان بلا أي فرق.
+  const rawMappings = Array.isArray(body?.mappings)
+    ? body.mappings
+    : Array.isArray(body?.tasks)
+      ? body.tasks
+      : [];
   const mappings = rawMappings
     .filter((m: any) => m && Number.isInteger(Number(m.sourceIndex)) && Number.isInteger(Number(m.refIndex)))
     .slice(0, 6)
