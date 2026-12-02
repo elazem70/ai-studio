@@ -17,6 +17,7 @@ import {
   headwearPairsConfirmResponse, personPositionAr, buildHeadwearClause, type HeadwearPairAsk,
 } from "@/lib/headwear";
 import { getHairColor, isKnownHairColor } from "@/lib/hair-colors";
+import { getHairOption } from "@/lib/hair-options";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -926,6 +927,10 @@ type SwapParams = {
    *  2026-11-18): المفتاح = فهرس مربع شخص المصدر، القيمة = معرّف الدرجة
    *  من hair-colors.ts — تُحقن في برومبت تمريرة إزالة الغطاء. */
   hairColors?: Record<string, string>;
+  /** خيارات الشعر بعد نزع الغطاء — طريقة الرابط (طلب المالك 23/11):
+   *  المفتاح = فهرس مربع شخص المصدر؛ لون/قصة/نوع/طول الشعر الظاهر بعد
+   *  النزع. المعرّفات غير المعروفة تُرفض، و«keep» = بلا تحديد. */
+  hairOptions?: Record<string, { hairColor?: string; hairStyle?: string; hairType?: string; hairLength?: string }>;
 };
 
 /** الترتيب العربي للمراجع (صورة المرجع الأولى/الثانية…) في نص السؤال. */
@@ -1067,7 +1072,22 @@ function parseSwapParams(body: any): { params?: SwapParams; error?: string; mess
       if (Number.isInteger(idx) && typeof v === "string" && isKnownHairColor(v)) hairColors[String(idx)] = v;
     }
   }
-  return { params: { sourcePath, garmentPaths, mappings, numResults, keepHeadwear, hairColors } };
+  // خيارات الشعر بعد نزع الغطاء (طريقة الرابط): لكل فهرس شخص مصدر —
+  // لون/قصة/نوع/طول، تُقبل المعرّفات المعروفة فقط و«keep» يُسقط.
+  const hairOptions: NonNullable<SwapParams["hairOptions"]> = {};
+  if (body?.hairOptions && typeof body.hairOptions === "object" && !Array.isArray(body.hairOptions)) {
+    for (const [k, v] of Object.entries(body.hairOptions as Record<string, any>)) {
+      const idx = Number(k);
+      if (!Number.isInteger(idx) || !v || typeof v !== "object") continue;
+      const entry: NonNullable<SwapParams["hairOptions"]>[string] = {};
+      if (typeof v.hairColor === "string" && isKnownHairColor(v.hairColor)) entry.hairColor = v.hairColor;
+      if (getHairOption("style", v.hairStyle)) entry.hairStyle = v.hairStyle;
+      if (getHairOption("type", v.hairType)) entry.hairType = v.hairType;
+      if (getHairOption("length", v.hairLength)) entry.hairLength = v.hairLength;
+      if (Object.keys(entry).length) hairOptions[String(idx)] = entry;
+    }
+  }
+  return { params: { sourcePath, garmentPaths, mappings, numResults, keepHeadwear, hairColors, hairOptions } };
 }
 
 /** Map a thrown error to an HTTP NextResponse (sync mode). */
@@ -1131,6 +1151,14 @@ type SwapContext = {
   headwearHairColors: Array<{ name: string; colorEn: string }>;
   /** لون شعر عام لصورة الشخص الواحد عند تعذّر الربط بالاسم ("" = بلا اختيار). */
   singleHairColorEn: string;
+  /** خيارات الشعر الإضافية لأشخاص النزع (طريقة الرابط 23/11): اسم الشخص
+   *  → وصف إنجليزي مدمج (طول/نوع/قصة) يُحقن في برومبت الإزالة. */
+  headwearHairSpecs: Array<{ name: string; specEn: string }>;
+  /** ناتج نزع الغطاء قبل التبديل — طريقة الرابط (خط أنابيب 2026-11-21):
+   *  لوحة المصدر بعد إزالة الأغطية بتحقق VLM مستقل + لصق منطقة الرأس فقط
+   *  بقناع مُريّش — التبديلات تبدأ منها. null = لم تنجح الخطوة فيُستأنف
+   *  المسار القديم (جملة إزالة في برومبتات التبديل + تمريرة بعد التبديل). */
+  preRemovalImg: { dataUrl: string; w: number; h: number } | null;
   /** Original source dimensions (post-EXIF-rotate) — the final file must
    *  come out at the source size (بلاغ المالك 2026-11-11 «حجم الصور صغير»). */
   srcW: number;
@@ -1144,6 +1172,115 @@ type SwapContext = {
     refIndex: number
   ) => Promise<{ garmentUrl: string | null; description: string }>;
 };
+
+/**
+ * برومبت نزع غطاء الرأس — موحّد بين خطوة ما قبل التبديل (طريقة الرابط)
+ * وتمريرة ما بعد التبديل (الاحتياط القديم). صيغة موضعية بالأسماء في
+ * متعدد الأشخاص، وعامة بصيغة المفرد في صورة الشخص الواحد.
+ */
+function buildHeadwearRemovePrompt(
+  targets: string[],
+  multiPerson: boolean,
+  hairColorClause: string,
+  hairSpecClause: string
+): string {
+  return (
+    (multiPerson && targets.length
+      ? `Photo editing task: REMOVE the head covering (hijab / headscarf / cap / headwear) from ONLY these person(s): ${targets.join(", ")} — remove it COMPLETELY from them, nothing left on their heads.
+
+REPLACEMENT: those person(s)' OWN NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching each person.
+
+ALL OTHER PERSONS in the photo: keep 100% IDENTICAL — same headwear (if any), same hair, same face, same clothing, same pose, same position. Do NOT touch their heads at all.
+
+KEEP 100% IDENTICAL for everything else (do NOT change anything else):
+- Same faces, same facial features, same expressions
+- Same clothing/outfit (the swapped outfits stay exactly as-is)
+- Same poses, same body positions
+- Same background, same lighting, same camera framing, same image size
+- Same photographic quality
+
+FAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair of the listed person(s) = FAILED edit. The forehead and hair of the listed person(s) must be fully visible with zero trace of the head covering.`
+      : `Photo editing task: REMOVE the head covering (hijab / headscarf / cap) from the person COMPLETELY.
+
+REPLACEMENT: the person's own NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching the person.
+
+KEEP 100% IDENTICAL (do NOT change anything else):
+- Same face, same facial features, same expression, same smile
+- Same clothing/outfit (the swapped outfit stays exactly as-is)
+- Same pose, same body position
+- Same background, same lighting, same camera framing, same image size
+- Same photographic quality
+
+FAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair = FAILED edit. The forehead and hair must be fully visible with zero trace of the head covering.`) +
+    hairColorClause +
+    hairSpecClause
+  );
+}
+
+/**
+ * تحقق VLM مستقل لخطوة نزع الغطاء (قاعدة طريقة الرابط: لا يُلصق ناتج فشل
+ * تحققه) — الغطاء أُزيل فعلًا لكل هدف، البقية سليمة، الهوية محفوظة.
+ * فشل الفحص نفسه (شبكة/429) = فشل الخطوة → تراجع للمسار القديم بأمان.
+ */
+async function verifyHeadwearRemoval(
+  zai: any,
+  resultDataUrl: string,
+  beforeDataUrl: string,
+  targets: string[],
+  peopleCount: number
+): Promise<{ ok: boolean; reason: string }> {
+  try {
+    zai = await ensureZaiClient();
+    const targetList = targets.join(", ");
+    const response = await with429Retry<{ choices?: Array<{ message?: { content?: string } }> }>(
+      "headwear verify",
+      () =>
+        withTimeout<{ choices?: Array<{ message?: { content?: string } }> }>(
+          zai.chat.completions.createVision({
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: `I'm testing a photo-editing AI. Compare these two images:
+
+- Image 1: BEFORE the edit
+- Image 2: AFTER the edit
+
+The requested edit was: REMOVE the head covering from ONLY these person(s): ${targetList} — and reveal their own natural hair.${peopleCount > 1 ? ` The photo has ${peopleCount} persons total.` : ""}
+
+Evaluate:
+1. HEADWEAR GONE: does EVERY listed person in Image 2 have a BARE head with visible natural hair — zero trace of hijab/scarf/cap/any fabric on or above their head? Any leftover fabric = removed=false.
+2. NATURAL HAIR: does each listed person have realistic natural hair in Image 2 (not a bald head, not a wig-looking cap)?
+3. OTHERS UNCHANGED: every other person in the photo is 100% identical in Image 2 (same headwear if any, same face, same clothing, same pose). Same background.
+4. IDENTITY: the listed persons in Image 2 are the SAME real people as Image 1 — same faces.
+
+Output JSON only:
+{"removed": true/false, "othersUnchanged": true/false, "identityPreserved": true/false, "reason": "one sentence — name any failing person/check"}`,
+                  },
+                  { type: "image_url", image_url: { url: beforeDataUrl } },
+                  { type: "image_url", image_url: { url: resultDataUrl } },
+                ],
+              },
+            ],
+            thinking: { type: "disabled" },
+          } as any),
+          45_000,
+          "headwear verify"
+        ),
+      [6_000, 12_000]
+    );
+    const text = response?.choices?.[0]?.message?.content ?? "";
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return { ok: false, reason: "verify returned no JSON" };
+    const parsed = JSON.parse(jsonMatch[0]);
+    const ok = !!parsed.removed && parsed.othersUnchanged !== false && parsed.identityPreserved !== false;
+    return { ok, reason: parsed.reason || (ok ? "ok" : "unverified") };
+  } catch (e) {
+    return { ok: false, reason: (e as Error)?.message || "verify failed" };
+  }
+}
 
 async function prepareSwapContext(
   params: SwapParams,
@@ -1238,7 +1375,7 @@ async function prepareSwapContext(
   // محافَظ عليه؛ الوضع المختلط (زوج إزالة وزوج مرجعه مغطّى) بلا جملة
   // إزالة عامة كيلا تتعارض مع المرجع المغطّى — تمريرة الإزالة الموضعية
   // بعد التبديل تتولّى إزالة أشخاص الأزواج المتضاربة فقط.
-  const headwearClause =
+  let headwearClause =
     params.keepHeadwear === true
       ? buildHeadwearClause(true)
       : params.keepHeadwear === false && !(headwearPairs && headwearPairs.some((p) => !p.mismatch))
@@ -1269,6 +1406,135 @@ async function prepareSwapContext(
   const srcMeta = await sharp(srcBuf).metadata();
   const size = pickBestSize(sendImg.w, sendImg.h);
   const [sizeW, sizeH] = size.split("x").map(Number);
+
+  // ── نزع الغطاء قبل التبديل — طريقة الرابط (خط أنابيب 2026-11-21) ──
+  // كان النزع تمريرة بعد التبديل: النموذج يقاوم «نزع الغطاء + تبديل
+  // الملابس» في تمريرة واحدة فيفشل فحص تبديل الشخص المغطّى (بلاغ المالك
+  // 2026-12-03 «الشخص الثاني يُنزع غطاؤه ولا تُبدل ملابسه») — أرضية
+  // الأمان تشحنه بملابسه القديمة ثم ينجح النزع لاحقًا فيظهر بلا غطاء
+  // وبملابسه القديمة. الحل الجذري من طريقة الرابط: النزع خطوة مستقلة
+  // قبل التبديل — تحرير واحد → تحقق VLM مستقل → لصق منطقة الرأس فقط
+  // بقناع مُريّش على اللوحة الأصلية (بقية الصورة بكسلات أصلية) — فالشخص
+  // يبدأ التبديل بلا غطاء أصلاً فتصبح تمريرته بجودة تمريرات غير
+  // المغطّين. فشل الخطوة → المسار القديم بأكمله كاحتياط.
+  let preRemovalImg: { dataUrl: string; w: number; h: number } | null = null;
+  const headwearHairSpecs: Array<{ name: string; specEn: string }> = [];
+  if (params.keepHeadwear === false && headwearRemoveTargets.length) {
+    onStage?.("headwear-pre", "نزع غطاء الرأس قبل تبديل الملابس…", "Removing head covering before the swap…", 12);
+    try {
+      // خيارات الشعر (طريقة الرابط 23/11): لكل هدف اسم — وصف مدمج
+      // (طول/نوع/قصة) من hair-options عبر فهرس مربعه في المصدر.
+      const optByIndex = params.hairOptions ?? {};
+      const nameToIdx = new Map<string, number>();
+      headwearPairs?.forEach((p, i) => {
+        if (!p.mismatch) return;
+        const mp = params.mappings[i];
+        const sp = srcPersons[mp.sourceIndex];
+        const name = sp ? personPositionName(sp, srcPersons) : "";
+        if (name && headwearRemoveTargets.includes(name)) nameToIdx.set(name, mp.sourceIndex);
+      });
+      for (const [name, si] of nameToIdx) {
+        const o = optByIndex[String(si)] ?? {};
+        const specEn = [
+          getHairOption("length", o.hairLength)?.en,
+          getHairOption("type", o.hairType)?.en,
+          getHairOption("style", o.hairStyle)?.en,
+        ].filter(Boolean).join(", ");
+        if (specEn) headwearHairSpecs.push({ name, specEn });
+      }
+      const specClauseFor = (names: string[]) => {
+        const rows = headwearHairSpecs.filter((t) => names.includes(t.name));
+        return rows.length
+          ? `\n\nHAIR STYLE REQUIREMENT: ${rows.map((t) => `${t.name} → ${t.specEn}`).join("; ")}. This applies ONLY to the revealed natural hair of the listed person(s); every other person's hair stays untouched.`
+          : "";
+      };
+      const colorClauseFor = (names: string[]) => {
+        const rows = headwearHairColors.filter((t) => names.includes(t.name));
+        if (rows.length) {
+          return `\n\nHAIR COLOR REQUIREMENT: ${rows.map((t) => `${t.name} → ${t.colorEn}`).join("; ")}. This directed color applies ONLY to the revealed natural hair of the listed person(s); every other person keeps their own natural hair color untouched.`;
+        }
+        if (!headwearHairColors.length && singleHairColorEn && srcPersons.length === 1) {
+          return `\n\nHAIR COLOR REQUIREMENT: the revealed natural hair color must be ${singleHairColorEn}.`;
+        }
+        return "";
+      };
+
+      // سلّم النزع من مستويين (طريقة الرابط: كل خطوة = تحرير سهل واحد +
+      // تحقق مستقل + لصق منطقة الرأس فقط):
+      //   المستوى 1 — تمريرة مجمّعة لكل الأهداف في نداء واحد.
+      //   المستوى 2 — تمريرة لكل هدف على حدة (نزع حجاب شخص واحد مهمة
+      //     أسهل بكثير للنموذج من نزع جميع الأغطية معًا).
+      // القاعدة الصارمة: لا يُلصق ناتج فشل تحققه (تحقق VLM مستقل لكل
+      // محاولة)، وفشل المستويين معًا → المسار القديم كاحتياط كامل.
+      let workingDataUrl = sendImg.dataUrl;
+      const accepted = new Set<string>();
+      const tryAccept = async (
+        b64: string,
+        names: string[]
+      ): Promise<boolean> => {
+        const fit = await sharp(Buffer.from(b64, "base64"))
+          .resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" })
+          .png()
+          .toBuffer();
+        const fitDataUrl = `data:image/png;base64,${fit.toString("base64")}`;
+        const chk = await verifyHeadwearRemoval(zai, fitDataUrl, workingDataUrl, names, srcPersons.length);
+        if (!chk.ok) {
+          console.warn(`[garment-swap] pre-swap removal not verified (${names.join(", ")}): ${chk.reason}`);
+          return false;
+        }
+        // قبول كامل للوحة الإزالة المتحقَّق منها — بلا لصق منطقة جزئية:
+        // لصق منطقة الرأس وحدها كان يترك حاشية قماش الحجاب عند حدود
+        // القناع المُريّش (بلاغ الفحص المتكرر «بقايا الحجاب على الكتفين»)
+        // فيراها فاحص التبديل لاحقاً بقايا قماش فيرفض كل التمريرات.
+        // القبول الكامل بنمط تمريرة ما بعد التبديل المجرّبة يلغي الحدود
+        // كلها، والوجوه تُقفل من الأصل، وتحقق «البقية سليمة + الهوية»
+        // يحمي من أي انحراف لوني للخلفية.
+        const pastedDataUrl = fitDataUrl;
+        const restored = await restoreFaces(sendImg.dataUrl, pastedDataUrl);
+        workingDataUrl = restored?.image ?? pastedDataUrl;
+        names.forEach((n) => accepted.add(n));
+        console.log(`[garment-swap] pre-swap removal VERIFIED for ${names.join(", ")} — full verified canvas accepted`);
+        return true;
+      };
+      // المستوى 1 — مجمّعة:
+      const combinedB64 = await editWithFilterCooldown(
+        "headwear removal (pre-swap, combined)",
+        () => buildHeadwearRemovePrompt(headwearRemoveTargets, srcPersons.length > 1, colorClauseFor(headwearRemoveTargets), specClauseFor(headwearRemoveTargets)),
+        [{ url: sendImg.dataUrl }],
+        size
+      );
+      if (combinedB64) {
+        await tryAccept(combinedB64, headwearRemoveTargets);
+      }
+
+      // المستوى 2 — لكل هدف لم يُقبل بعد تمريرة مستقلة على اللوحة المتراكمة:
+      for (const [name] of nameToIdx) {
+        if (accepted.has(name)) continue;
+        const soloB64 = await editWithFilterCooldown(
+          "headwear removal (pre-swap, single)",
+          () => buildHeadwearRemovePrompt([name], srcPersons.length > 1, colorClauseFor([name]), specClauseFor([name])),
+          [{ url: workingDataUrl }],
+          size
+        );
+        if (soloB64) {
+          await tryAccept(soloB64, [name]);
+        }
+      }
+
+      if (accepted.size === headwearRemoveTargets.length && headwearRemoveTargets.length > 0) {
+        preRemovalImg = { dataUrl: workingDataUrl, w: sendImg.w, h: sendImg.h };
+        // الرؤوس كلها صارت عارية → جملة الإزالة في برومبتات التبديل تُساق
+        // (طلب «أزل الغطاء» على رأس عارٍ يربك النموذج ويشوّه الفحص —
+        // هذا هو جذر بلاغ «الشخص الثاني بلا تبديل»)
+        headwearClause = "";
+        console.log(`[garment-swap] pre-swap removal COMPLETE — swaps start bare-headed for: ${headwearRemoveTargets.join(", ")}`);
+      } else {
+        console.warn(`[garment-swap] pre-swap removal incomplete (${accepted.size}/${headwearRemoveTargets.length}) — falling back to post-swap pass`);
+      }
+    } catch (e) {
+      console.warn("[garment-swap] pre-swap headwear removal failed (falling back):", (e as Error)?.message);
+    }
+  }
 
   // Per-(reference-image, person) cache + in-flight dedup: parallel callers
   // asking for the SAME garment share ONE extraction (no duplicate calls).
@@ -1303,7 +1569,24 @@ async function prepareSwapContext(
         extractGarmentOnWhite(zai, torsoForAI.dataUrl),
         describeGarment(zai, torsoForAI.dataUrl),
       ]);
-      const entry = { garmentUrl: extracted ?? torsoForAI.dataUrl, description: sanitizeDescription(rawDesc) };
+      // قصّ الهوامش البيضاء من القطعة المستخرجة (بلاغ 2026-12-03 «رقعة
+      // عائمة صغيرة»: الاستخراج يترك حاشية بيضاء فتوضع القطعة نفسها
+      // أصغر من صندوق الشخص فيبدو التركيب قميصًا صغيرًا طائرًا على الصدر).
+      // trim يحاذي حدود القماش الفعلية فتملأ القطعة صندوقها بالكامل.
+      let garmentUrl = extracted ?? torsoForAI.dataUrl;
+      if (extracted) {
+        try {
+          const trimmed = await sharp(Buffer.from(extracted.slice(extracted.indexOf(",") + 1), "base64"))
+            .trim({ threshold: 35 })
+            .png()
+            .toBuffer();
+          if (trimmed.length > 1000) {
+            garmentUrl = `data:image/png;base64,${trimmed.toString("base64")}`;
+            console.log("[garment-swap] garment patch whitespace-trimmed before composite");
+          }
+        } catch { /* فشل القصّ — القطعة كما هي */ }
+      }
+      const entry = { garmentUrl, description: sanitizeDescription(rawDesc) };
       garmentCache.set(cacheKey, entry);
       return entry;
     })();
@@ -1323,6 +1606,8 @@ async function prepareSwapContext(
     headwearRemoveTargets,
     headwearHairColors,
     singleHairColorEn,
+    headwearHairSpecs,
+    preRemovalImg,
     srcW: srcMeta.width ?? 0,
     srcH: srcMeta.height ?? 0,
     size,
@@ -1364,7 +1649,7 @@ async function runSwapPipeline(
   // differences allowed, same design + same identity (same as try-on).
   variation?: { index: number; total: number }
 ): Promise<Record<string, unknown>> {
-  const { zai, srcPersons, sendImg, srcW, srcH, size, sizeW, sizeH, getGarment, headwearClause } = ctx;
+  const { zai, srcPersons, sendImg, srcW, srcH, size, sizeW, sizeH, getGarment, headwearClause, preRemovalImg, headwearHairSpecs } = ctx;
 
   const multiPerson = srcPersons.length > 1;
   // Multi-result variation hint: result r+1 of n — keeps the SAME design and
@@ -1373,12 +1658,21 @@ async function runSwapPipeline(
     variation && variation.total > 1
       ? `\n\nRESULT VARIATION: this is result ${variation.index + 1} of ${variation.total}. Keep the EXACT same garment design, colors and pieces, and the SAME person identity — only subtle natural differences (fabric drape, folds, shadow detail) are allowed.`
       : "";
+  // طريقة الرابط — قاعدة «كل خطوة تُقاس على حالتها قبلها»: الفاحص يقارن
+  // بأساس ما قبل التبديل (ناتج نزع الغطاء المتحقَّق منه) لا بالصورة الأصلية —
+  // وإلا يَعُدّ تغيّر شعر/غطاء بقية الأشخاص (من نزع الغطاء المشروع) نتيجة
+  // مرفوضة فيفشل كل التمريرات (هذا هو جذر بلاغ «الشخص الثاني بلا تبديل»).
+  // الملابس نفسها متطابقة في الأساسين (النزع لا يمس الجسد — تحقق مستقل)
+  // فبقية الفحوصات صحيحة على الأساسين.
+  const verifyBaseline = preRemovalImg?.dataUrl ?? sendImg.dataUrl;
   let resultBuf: Buffer | null = null;
   const applied: Array<{ sourceIndex: number; refIndex: number; attempts: number; quality?: "ok" | "unchanged" | "composite" }> = [];
 
   // CHAINED edits: mapping k edits the RESULT of mapping k-1 (with 2+
   // mappings, restarting from the original would erase earlier swaps).
-  let currentImg = sendImg;
+  // طريقة الرابط: تبدأ السلسلة من ناتج نزع الغطاء المتحقَّق منه (إن وجد)
+  // فتبدأ الأشخاص المغطّون التبديل بلا غطاء أصلاً.
+  let currentImg = preRemovalImg ?? sendImg;
 
   // سجل تراكمي بالأشخاص المبدلين حتى الآن (بلاغ المالك 2026-11-28 «الملابس
   // لم تبدل للأشخاص المحددين جميعًا بل شخص ثم شخصين»): كل تمريرة تضيف
@@ -1726,7 +2020,7 @@ async function runSwapPipeline(
       const verification = await verifySwapResult(
         zai,
         attemptDataUrl,
-        sendImg.dataUrl,
+        verifyBaseline,
         cumulativeTargets,
         srcPersons.length
       );
@@ -1839,7 +2133,7 @@ async function runSwapPipeline(
       const finalCheck = await verifySwapResult(
         zai,
         currentImg.dataUrl,
-        sendImg.dataUrl,
+        verifyBaseline,
         allTargets.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
         srcPersons.length
       );
@@ -1904,7 +2198,7 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
         const repairCheck = await verifySwapResult(
           zai,
           repairDataUrl,
-          sendImg.dataUrl,
+          verifyBaseline,
           allTargets.map((s) => ({ who: s.who, garment: s.garment })),
           srcPersons.length
         );
@@ -1925,10 +2219,10 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
   }
 
   // ── غطاء الرأس (طلب المالك 2026-11-15): الإجابة «لا» = إزالة فعلية ──
-  // تمريرة تحرير مخصّصة بعد اكتمال التبديل: النموذج يقاوم إزالة الحجاب
-  // داخل تمريرة تبديل الملابس (مُجرّب)، فالإزالة تتم هنا على النتيجة
-  // النهائية ببرومبت مخصّص. فشل التمريرة لا يُسقط نتيجة التبديل (fail-open).
-  if (ctx.keepHeadwear === false) {
+  // تمريرة احتياطية: تعمل فقط حين لم تنجح خطوة النزع قبل التبديل (طريقة
+  // الرابط) — فينجح النزع الآن بعد اكتمال التبديل ببرومبت مخصّص. فشل
+  // التمريرة لا يُسقط نتيجة التبديل (fail-open).
+  if (ctx.keepHeadwear === false && !ctx.preRemovalImg) {
     onStage?.("headwear-remove", "إزالة غطاء الرأس وإظهار الشعر…", "Removing head cover, revealing hair…", 92);
     try {
       // استهداف موضعي في الصور متعددة الأشخاص (الإصلاح 2026-11-15 «طلب نزع
@@ -1947,23 +2241,12 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
       } else if (ctx.singleHairColorEn) {
         hairColorClause = `\n\nHAIR COLOR REQUIREMENT: the revealed natural hair color must be ${ctx.singleHairColorEn}.`;
       }
-      const removePrompt =
-        (multiPerson && targets.length
-          ? `Photo editing task: REMOVE the head covering (hijab / headscarf / cap / headwear) from ONLY these person(s): ${targets.join(", ")} — remove it COMPLETELY from them, nothing left on their heads.
-
-REPLACEMENT: those person(s)' OWN NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching each person.
-
-ALL OTHER PERSONS in the photo: keep 100% IDENTICAL — same headwear (if any), same hair, same face, same clothing, same pose, same position. Do NOT touch their heads at all.
-
-KEEP 100% IDENTICAL for everything else (do NOT change anything else):
-- Same faces, same facial features, same expressions
-- Same clothing/outfit (the swapped outfits stay exactly as-is)
-- Same poses, same body positions
-- Same background, same lighting, same camera framing, same image size
-- Same photographic quality
-
-FAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair of the listed person(s) = FAILED edit. The forehead and hair of the listed person(s) must be fully visible with zero trace of the head covering.`
-          : `Photo editing task: REMOVE the head covering (hijab / headscarf / cap) from the person COMPLETELY.\n\nREPLACEMENT: the person's own NATURAL HAIR — a realistic full head of hair: natural hairline, forehead fully uncovered, hair falling naturally around the head and shoulders. Natural hair color and texture matching the person.\n\nKEEP 100% IDENTICAL (do NOT change anything else):\n- Same face, same facial features, same expression, same smile\n- Same clothing/outfit (the swapped outfit stays exactly as-is)\n- Same pose, same body position\n- Same background, same lighting, same camera framing, same image size\n- Same photographic quality\n\nFAILURE CONDITION: any remaining fabric, scarf, cap, or covering on the head or hair = FAILED edit. The forehead and hair must be fully visible with zero trace of the head covering.`) + hairColorClause;
+      // خيارات الشعر (طريقة الرابط 23/11): طول/نوع/قصة لكل هدف اسم.
+      const specClause = headwearHairSpecs.length
+        ? `\n\nHAIR STYLE REQUIREMENT: ${headwearHairSpecs.map((t) => `${t.name} → ${t.specEn}`).join("; ")}. This applies ONLY to the revealed natural hair of the listed person(s); every other person's hair stays untouched.`
+        : "";
+      // نفس نص برومبت الإزالة الموحّد (مستخرج إلى مساعد مشترك)
+      const removePrompt = buildHeadwearRemovePrompt(targets, multiPerson, hairColorClause, specClause);
       const b64 = await editWithFilterCooldown(
         "headwear removal",
         () => removePrompt,

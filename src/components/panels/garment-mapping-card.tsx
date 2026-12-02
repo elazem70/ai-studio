@@ -1,5 +1,6 @@
 "use client";
 
+import { Fragment } from "react";
 import { useI18n } from "@/lib/i18n";
 import { useImageStore } from "@/stores/image-store";
 import {
@@ -19,6 +20,7 @@ import {
   Images,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { HAIR_STYLES, HAIR_TYPES, HAIR_LENGTHS, HAIR_OPTION_KEEP } from "@/lib/hair-options";
 
 /**
  * Studio tab — "ربط الأشخاص بالملابس" card.
@@ -169,8 +171,8 @@ export function GarmentMappingCard() {
             const rowRefImage = Math.min(m.refImage ?? 0, Math.max(0, refList.length - 1));
             const rowRefBoxes = refBoxesByImage[rowRefImage] ?? [];
             return (
+            <Fragment key={i}>
             <div
-              key={i}
               onClick={() => setActiveRow(i)}
               className={cn(
                 "flex items-center gap-1.5 p-1.5 rounded-md border cursor-pointer flex-wrap",
@@ -239,6 +241,48 @@ export function GarmentMappingCard() {
                 </button>
               )}
             </div>
+            {/* خيارات الشعر بعد نزع غطاء الرأس — طريقة الرابط (طلب المالك 23/11):
+                قصة/نوع/طول لكل صف ربط على حدة؛ تُطبَّق عند قرار «نزع» في نافذة
+                غطاء الرأس فقط، والافتراضي «بدون تغيير» لا يُرسل للخادم */}
+            <div
+              className="w-full flex items-center gap-1.5 flex-wrap px-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span className="text-[9px] text-muted-foreground shrink-0">
+                {isAr ? "شعر الشخص بعد نزع الغطاء:" : "Hair after removal:"}
+              </span>
+              <select
+                value={m.hairStyle ?? HAIR_OPTION_KEEP}
+                onChange={(e) => updateRow(i, { hairStyle: e.target.value === HAIR_OPTION_KEEP ? undefined : e.target.value })}
+                className="h-6 rounded-md border border-purple-300/60 bg-background text-[10px] px-1 max-w-[130px]"
+                title={isAr ? "قصة الشعر بعد نزع الغطاء" : "Hairstyle after removal"}
+              >
+                {HAIR_STYLES.map((o) => (
+                  <option key={o.id} value={o.id}>{o.ar}</option>
+                ))}
+              </select>
+              <select
+                value={m.hairType ?? HAIR_OPTION_KEEP}
+                onChange={(e) => updateRow(i, { hairType: e.target.value === HAIR_OPTION_KEEP ? undefined : e.target.value })}
+                className="h-6 rounded-md border border-purple-300/60 bg-background text-[10px] px-1 max-w-[120px]"
+                title={isAr ? "نوع الشعر بعد نزع الغطاء" : "Hair type after removal"}
+              >
+                {HAIR_TYPES.map((o) => (
+                  <option key={o.id} value={o.id}>{o.ar}</option>
+                ))}
+              </select>
+              <select
+                value={m.hairLength ?? HAIR_OPTION_KEEP}
+                onChange={(e) => updateRow(i, { hairLength: e.target.value === HAIR_OPTION_KEEP ? undefined : e.target.value })}
+                className="h-6 rounded-md border border-purple-300/60 bg-background text-[10px] px-1 max-w-[130px]"
+                title={isAr ? "طول الشعر بعد نزع الغطاء" : "Hair length after removal"}
+              >
+                {HAIR_LENGTHS.map((o) => (
+                  <option key={o.id} value={o.id}>{o.ar}</option>
+                ))}
+              </select>
+            </div>
+            </Fragment>
             );
           })}
 

@@ -1,5 +1,6 @@
 "use client";
 import { useHeadwearStore } from "@/stores/headwear-store";
+import { pollTaskResult } from "@/lib/task-client";
 
 /**
  * postWithHeadwearConfirm — مساعد موحّد لكل الخدمات التوليدية (طلب المالك
@@ -20,13 +21,18 @@ import { useHeadwearStore } from "@/stores/headwear-store";
  */
 export async function postWithHeadwearConfirm(
   url: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  opts?: { waitTask?: boolean; waitTimeoutMs?: number }
 ): Promise<{ r: Response; d: any } | null> {
+  // waitTask (إصلاح 502 بوابة المعاينة 2026-11-26): يُرسل async:true مع الطلب —
+  // المسار يعيد { taskId } فورًا وتُستقصى النتيجة حتى الاكتمال ثم تُعاد
+  // بنفس شكل الرد المتزامن كأن شيئًا لم يكن. المسارات التي لا تدعم async
+  // بعدُ تتجاهل الحقل وتعمل متزامنة كالسابق — لا كسر لأي مسار.
   const post = () =>
     fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(opts?.waitTask ? { ...body, async: true } : body),
     });
   let r = await post();
   let d = await r.json().catch(() => ({}) as any);
@@ -57,6 +63,18 @@ export async function postWithHeadwearConfirm(
     }
     r = await post();
     d = await r.json().catch(() => ({}) as any);
+  }
+  if (opts?.waitTask && d?.taskId) {
+    try {
+      const result = await pollTaskResult(String(d.taskId), opts.waitTimeoutMs ?? 15 * 60_000);
+      return { r, d: result };
+    } catch (e: any) {
+      const msg = e?.message || "فشلت العملية في الخلفية";
+      return {
+        r: new Response(JSON.stringify({ error: msg }), { status: 502, headers: { "Content-Type": "application/json" } }),
+        d: { error: msg },
+      };
+    }
   }
   return { r, d };
 }

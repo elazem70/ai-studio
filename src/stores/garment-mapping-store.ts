@@ -29,6 +29,11 @@ export type GarmentMapping = {
   refIndex: number;
   /** Index into the reference-image list (0 = the first/primary image). */
   refImage: number;
+  /** خيارات الشعر بعد نزع غطاء الرأس — طريقة الرابط (طلب المالك 23/11):
+   *  قصة/نوع/طول لكل صف ربط على حدة. undefined = «بدون تغيير» — لا يُرسل. */
+  hairStyle?: string;
+  hairType?: string;
+  hairLength?: string;
 };
 
 interface GarmentMappingState {

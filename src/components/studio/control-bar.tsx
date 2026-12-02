@@ -124,6 +124,17 @@ export function ControlBar() {
       // والمهمة لا تبدأ أصلًا (صفر سجلات على الخادم). الآن نفس مساعد السؤال
       // الموحّد (نافذة داخل التطبيق + لون الشعر لكل مربع) يجيب ثم يعيد
       // الإرسال بـ keepHeadwear/hairColors فتبدأ المهمة فعلًا.
+      // خيارات الشعر بعد نزع الغطاء — طريقة الرابط (طلب المالك 23/11):
+      // تُجمع من صفوف الربط (قصة/نوع/طول لكل شخص مصدر) — «بدون تغيير»
+      // لا يُرسل، واللون يبقى من نافذة غطاء الرأس كما هو.
+      const hairOptions: Record<string, { hairStyle?: string; hairType?: string; hairLength?: string }> = {};
+      for (const m of mp.mappings) {
+        const o: { hairStyle?: string; hairType?: string; hairLength?: string } = {};
+        if (m.hairStyle && m.hairStyle !== "keep") o.hairStyle = m.hairStyle;
+        if (m.hairType && m.hairType !== "keep") o.hairType = m.hairType;
+        if (m.hairLength && m.hairLength !== "keep") o.hairLength = m.hairLength;
+        if (Object.keys(o).length) hairOptions[String(m.sourceIndex)] = o;
+      }
       const swapBody = {
         sourcePath: source.path || source.url,
         // MULTI-REFERENCE: every mapping row points at its own image.
@@ -134,6 +145,8 @@ export function ControlBar() {
           refIndex: m.refIndex,
           refImage: m.refImage ?? 0,
         })),
+        // خيارات الشعر بعد نزع الغطاء (تُطبَّق فقط عند قرار النزع)
+        ...(Object.keys(hairOptions).length ? { hairOptions } : {}),
         // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
         numResults: getEffectiveSettings(settings).numResults,
         async: true,
