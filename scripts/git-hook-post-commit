@@ -1,0 +1,100 @@
+#!/bin/bash
+# git post-commit hook — ترقيم الإصدار تلقائيًا + إظهار الرقم في GitHub دائمًا
+# قرار المالك 2026-11-09: تعديل جوهري → major، ميزة جديدة → minor، الباقي → بلا تغيير.
+# قرار المالك 2026-11-15: «أريد عند الرفع يظهر رقم الإصدار دائمًا» — حتى
+# الإصلاحات (بلا ترقيم) والتزامات النظام تحرّك علامة الإصدار الحالي إلى آخر
+# التزام وتدفعها فورًا، فتظهر العلامة دائمًا على رأس الفرع في GitHub.
+# المصدر: scripts/git-hook-post-commit (يُثبَّت إلى .git/hooks/post-commit)
+# التثبيت: bash scripts/install-version-hook.sh
+set -u
+# الخطّاف الفعّال يقع في scripts/git-hooks/ (core.hooksPath) وgit يستدعيه
+# وcwd = جذر المشروع — لذا الجذر من git نفسه، لا من dirname $0 (فاشل لأنه
+# يعطي .git أو scripts حسب مكان النسخة).
+P="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[ -z "$P" ] && P="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$P"
+# تنظيف بيئة git الداخلية مبكرًا (لأن الخطّاف نفسه سيلتزم لاحقًا)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES 2>/dev/null || true
+
+VER=$(node -p "require('./package.json').version" 2>/dev/null || true)
+[ -z "$VER" ] && exit 0
+TAG="v$VER"
+SUBJ=$(git log -1 --format=%s 2>/dev/null) || exit 0
+[ -z "$SUBJ" ] && exit 0
+
+# ---- دفع متين مع تسجيل مرئي (بلاغ المالك 2026-11-16: «الرقم يختفي ويتكرر»):
+# كان الدفع يُبتلع فشله بصمت (|| true) — أي تعديل تاريخ (amend/rebase) يكسر
+# الدفع العادي فتتأخر الفرع أيامًا بينما الوسم وحده يُرفع، فيبدو الرقم
+# مختفيًا على GitHub. الآن: محاولة عادية ثم --force-with-lease عند الرفض،
+# وكل نتيجة تُسجَّل في data/version-hook.log للتشخيص الفوري.
+PUSHLOG="$P/data/version-hook.log"
+push_main() {
+  if git push origin main >/dev/null 2>&1; then
+    echo "$(date -u +%FT%TZ) OK: main pushed $(git rev-parse --short HEAD 2>/dev/null)" >> "$PUSHLOG"
+    return 0
+  fi
+  if git push --force-with-lease origin main >/dev/null 2>&1; then
+    echo "$(date -u +%FT%TZ) OK: main force-with-lease pushed (تاريخ أعيدت كتابته؟) $(git rev-parse --short HEAD 2>/dev/null)" >> "$PUSHLOG"
+    return 0
+  fi
+  echo "$(date -u +%FT%TZ) FAIL: main push failed — الرقم قد يتأخر على GitHub حتى الدفع القادم" >> "$PUSHLOG"
+  return 1
+}
+push_tag() {
+  if git push --force origin "$1" >/dev/null 2>&1; then
+    echo "$(date -u +%FT%TZ) OK: tag $1 pushed" >> "$PUSHLOG"
+  else
+    echo "$(date -u +%FT%TZ) FAIL: tag $1 push failed" >> "$PUSHLOG"
+  fi
+}
+
+# ---- حارس التكرار: التزامات النظام لا تُصنَّف لكنها تُحدّث موضع العلامة ----
+GUARDED=0
+case "$SUBJ" in
+  "[version]"*) GUARDED=1 ;;
+  "daily auto-backup"*) GUARDED=1 ;;
+  *"auto-committed at end-of-session"*) GUARDED=1 ;;
+  *-cron) GUARDED=1 ;;
+esac
+
+# ---- الترقيم (قرار المالك 2026-11-30: مخطط عشري — أي تحديث أو تعديل يرفع
+# الرقم: الثالث +1، وعند بلوغه 10 يصفر ويرفع الثاني، وعند بلوغ الثاني 10
+# يصفر ويرفع الأول — مثال المالك: 6.2.10 → 6.3.0). التزامات النظام والإصدار
+# لا ترفع الرقم، فقط تحرّك العلامة. ----
+if [ "$GUARDED" -eq 0 ]; then
+  RESULT=$(bash scripts/bump-version.sh next 2>/dev/null) || RESULT=""
+  NEWVER=$(echo "$RESULT" | awk '{print $3}')
+  TYPE="next"
+  if [ -n "$NEWVER" ] && [ -n "$(git status --porcelain package.json 2>/dev/null)" ]; then
+      unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES 2>/dev/null || true
+      git add package.json
+      git commit -m "[version] bump to $NEWVER — $TYPE ($SUBJ)" >/dev/null 2>&1 || true
+      # ---- علامة الإصدار + دفعها (طلب المالك 2026-11-15: الرقم يجب أن يظهر في GitHub) ----
+      # تُنشأ العلامة على التزام الترقيم نفسه (الذي يحمل package.json المحدّث)،
+      # ثم يُدفع الفرع والعلامة معًا؛ الفشل لا يفسد الترقيم المحلي.
+      if git tag -a "v$NEWVER" -m "الإصدار $NEWVER — $SUBJ" 2>/dev/null; then
+        push_main; push_tag "v$NEWVER"
+        # Release في GitHub ليظهر الرقم في صفحة الإصدارات (طلب المالك 2026-11-15)
+        node scripts/gh-release.cjs "AI Studio v$NEWVER" "$SUBJ" >/dev/null 2>&1 || true
+        echo "[version-hook] $RESULT + tag v$NEWVER (pushed + release)"
+      else
+        echo "[version-hook] $RESULT (tag v$NEWVER موجود مسبقًا)"
+      fi
+      exit 0  # العلامة الجديدة وُضعت على التزام الترقيم — انتهى
+    fi
+fi
+
+# ---- إظهار الرقم دائمًا (الإصلاحات والتزامات النظام — طلب المالك 2026-11-15):
+# حرّك علامة الإصدار الحالي إلى هذا الالتزام وادفع الفرع والعلامة فورًا —
+# بهذا تظهر العلامة دائمًا على رأس الفرع في GitHub حتى بلا ترقيم. ----
+if git tag -f -a "$TAG" -m "الإصدار $VER — $SUBJ" 2>/dev/null; then
+  push_main; push_tag "$TAG"
+  # إن غاب Release لهذا الإصدار أنشئه (لا يكتب فوق موجود أبدًا)
+  node scripts/gh-release.cjs --create-if-missing >/dev/null 2>&1 || true
+  echo "[version-hook] tag $TAG moved to HEAD and pushed"
+else
+  # فشل إعادة الوضع (نادر) — تأكد على الأقل من دفع الفرع
+  push_main || true
+  echo "[version-hook] tag $TAG retag failed — branch pushed"
+fi
+exit 0
