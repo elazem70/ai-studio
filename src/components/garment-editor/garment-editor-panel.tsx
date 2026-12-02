@@ -1794,6 +1794,9 @@ function GarmentSwapFromRef({
         sourcePath: resultActive && result ? result.url : (source!.path || source!.url),
         garmentPath: reference.path || reference.url,
         mappings,
+        // فصل المرحلتين (تصميم المالك 2026-12-03): التبديل فقط هنا والأغطية
+        // تبقى — سؤال النزع يظهر بعد ظهور النتيجة (headwear-remove مستقلة).
+        keepHeadwear: true,
         async: true,
       };
       const confirmFlow = await postWithHeadwearConfirm("/api/images/garment-swap", swapBody);
@@ -1827,6 +1830,7 @@ function GarmentSwapFromRef({
       // والمهمة تكمل وتُسلّم نتائجها حتى بعد انتهاء الاستقصاء — فلا نقطع مبكرًا.
       const deadline = Date.now() + 20 * 60 * 1000;
       let done = false;
+      let firstResultUrl: string | null = null;
       while (Date.now() < deadline) {
         await new Promise((res) => setTimeout(res, 2500));
         const pr = await fetch(`/api/images/garment-swap?jobId=${encodeURIComponent(d.jobId)}`);
@@ -1842,6 +1846,7 @@ function GarmentSwapFromRef({
         if (pj?.status === "error") throw new Error(pj.message || pj.error || "swap failed");
         const res0 = (pj?.result ?? pj?.results?.[0]) as { url?: string; width?: number; height?: number } | undefined;
         if (!res0?.url) throw new Error(isAr ? "لم تُرجع الخدمة نتيجة" : "service returned no result");
+        firstResultUrl = res0.url;
         onResult({ url: res0.url, width: res0.width ?? 0, height: res0.height ?? 0 });
         done = true;
         break;
@@ -1858,6 +1863,45 @@ function GarmentSwapFromRef({
         return;
       }
       toast({ title: isAr ? "✅ تم تبديل الملابس" : "✅ Garment swapped" });
+
+      // ── المرحلة الثانية (تصميم المالك 2026-12-03): سؤال نزع الحجاب بعد
+      // ظهور النتيجة. «الاحتفاظ» → تبقى النتيجة كما هي؛ «نزعه» → النتيجة
+      // تصبح مصدرًا لخدمة النزع المستقلة وتظهر النتيجة الجديدة. لا غطاء →
+      // لا سؤال أصلًا. فشل المرحلة لا يمس نتيجة التبديل (fail-open).
+      try {
+        const firstUrl = firstResultUrl;
+        if (firstUrl) {
+          const hwFlow = await postWithHeadwearConfirm("/api/images/headwear-remove", {
+            sourcePath: firstUrl,
+            async: true,
+          });
+          if (hwFlow?.d?.jobId) {
+            const hwDeadline = Date.now() + 12 * 60 * 1000;
+            while (Date.now() < hwDeadline) {
+              await new Promise((res) => setTimeout(res, 2500));
+              const hpr = await fetch(`/api/images/headwear-remove?jobId=${encodeURIComponent(hwFlow.d.jobId)}`);
+              const hpj = await hpr.json().catch(() => ({}));
+              if (!hpr.ok) continue;
+              if (hpj?.status === "running") {
+                setSwapProgress(isAr ? (hpj.stageLabelAr || "نزع الحجاب…") : (hpj.stageLabelEn || "Removing head cover…"));
+                continue;
+              }
+              if (hpj?.status === "error") {
+                toast({ title: isAr ? "تعذّر نزع الحجاب — نتيجة التبديل كما هي" : "Removal failed — swap result kept", description: hpj.message, variant: "destructive" });
+                break;
+              }
+              const hres = hpj?.result;
+              if (hres?.url && !hres?.unchanged) {
+                onResult({ url: hres.url, width: hres.width ?? 0, height: hres.height ?? 0 });
+                toast({ title: isAr ? "✅ تم نزع الحجاب وإظهار الشعر" : "✅ Head cover removed — hair revealed" });
+              }
+              break;
+            }
+          }
+        }
+      } catch {
+        // فشل المرحلة الثانية لا يمس نتيجة التبديل
+      }
     } catch (err) {
       toast({ title: isAr ? "فشل تبديل الملابس" : "Garment swap failed", description: String(err), variant: "destructive" });
     } finally {

@@ -145,8 +145,13 @@ export function ControlBar() {
           refIndex: m.refIndex,
           refImage: m.refImage ?? 0,
         })),
-        // خيارات الشعر بعد نزع الغطاء (تُطبَّق فقط عند قرار النزع)
+        // خيارات الشعر بعد نزع الغطاء — تُستهلك في المرحلة الثانية فقط
+        // (خدمة headwear-remove بعد ظهور النتيجة)
         ...(Object.keys(hairOptions).length ? { hairOptions } : {}),
+        // فصل المرحلتين (تصميم المالك 2026-12-03): المرحلة الأولى = تبديل
+        // الملابس فقط والأغطية تبقى كما هي — سؤال النزع يظهر بعد ظهور
+        // النتيجة لا قبله، والنزع خدمة مستقلة على النتيجة نفسها.
+        keepHeadwear: true,
         // MULTI-RESULT: same setting as the normal try-on path (عدد النتائج).
         numResults: getEffectiveSettings(settings).numResults,
         async: true,
@@ -324,6 +329,88 @@ export function ControlBar() {
       toast({
         title: locale === "ar" ? "✅ تم تبديل الملابس بالمربعات" : "✅ Garment swapped (boxes)",
       });
+
+      // ── المرحلة الثانية (تصميم المالك 2026-12-03): سؤال نزع الحجاب بعد ──
+      // ظهور النتيجة. «الاحتفاظ» → النتيجة تبقى كما هي تمامًا؛ «نزعه» →
+      // النتيجة تتحول إلى مصدر في خدمة نزع الحجاب المستقلة وتظهر النتيجة
+      // الجديدة (تبديل ملابس + نزع حجاب). لا غطاء في النتيجة → لا سؤال أصلًا.
+      try {
+        const firstUrl = (jobResults[0] as any)?.url ?? (r as any)?.url;
+        if (firstUrl) {
+          const hwFlow = await postWithHeadwearConfirm("/api/images/headwear-remove", {
+            sourcePath: firstUrl,
+            async: true,
+            ...(Object.keys(hairOptions).length ? { hairOptions } : {}),
+          });
+          if (hwFlow?.d?.jobId) {
+            // قرار النزع = نعم — المهمة انطلقت على النتيجة، نعرض تقدمها حيًا
+            const hwStartedAt = Date.now();
+            startGen();
+            updateStep({
+              stage: "generating",
+              percent: 20,
+              label: locale === "ar" ? "نزع الحجاب وإظهار الشعر…" : "Removing head cover…",
+            });
+            const hwDeadline = Date.now() + 12 * 60 * 1000;
+            while (Date.now() < hwDeadline) {
+              await new Promise((res) => setTimeout(res, 2500));
+              const hpr = await fetch(`/api/images/headwear-remove?jobId=${encodeURIComponent(hwFlow.d.jobId)}`);
+              const hpj = await hpr.json().catch(() => ({}));
+              if (!hpr.ok) continue;
+              if (hpj?.status === "running") {
+                updateStep({
+                  stage: "generating",
+                  percent: Math.max(20, Math.min(95, Number(hpj.percent) || 50)),
+                  label: locale === "ar" ? (hpj.stageLabelAr || "نزع الحجاب…") : (hpj.stageLabelEn || "Removing head cover…"),
+                });
+                continue;
+              }
+              if (hpj?.status === "error") {
+                toast({ title: locale === "ar" ? "تعذّر نزع الحجاب — نتيجة التبديل كما هي" : "Removal failed — swap result kept as-is", description: hpj.message, variant: "destructive" });
+                break;
+              }
+              const hres = hpj?.result;
+              if (hres?.url && !hres?.unchanged) {
+                setResults([
+                  {
+                    id: `swap-${Date.now()}-hw`,
+                    url: hres.url,
+                    thumbnailUrl: hres.url,
+                    seed: "headwear-remove",
+                    width: hres.width,
+                    height: hres.height,
+                    qualityScore: null,
+                    createdAt: Date.now(),
+                  },
+                ]);
+                pushStudioHistory("Headwear removal (phase 2 on swap result)");
+                if (hres.failedFor?.length) {
+                  toast({
+                    title: locale === "ar" ? "⚠️ نزع جزئي للحجاب" : "⚠️ Partial headwear removal",
+                    description: locale === "ar"
+                      ? `نجح النزع عن: ${hres.removedFor?.join("، ") || "—"} — ولم ينجح عن: ${hres.failedFor.join("، ")}`
+                      : `Removed for: ${hres.removedFor?.join(", ") || "—"}; failed: ${hres.failedFor.join(", ")}`,
+                    variant: "destructive",
+                  });
+                } else {
+                  toast({ title: locale === "ar" ? "✅ تم نزع الحجاب وإظهار الشعر" : "✅ Head cover removed — hair revealed" });
+                }
+              }
+              break;
+            }
+            complete({
+              modelUsed: "headwear-remove",
+              durationMs: Date.now() - hwStartedAt,
+              qualityScore: undefined,
+              qualityIssues: [],
+            });
+          }
+          // hwFlow === null (المالك ألغى النافذة) أو لا jobId (لا غطاء/احتفاظ)
+          // → النتيجة تبقى كما هي — بلا أي رسالة فشل.
+        }
+      } catch {
+        // فشل المرحلة الثانية لا يمس نتيجة التبديل أبدًا (fail-open صادق)
+      }
     } catch (e) {
       setError("errors.unknown", e instanceof Error ? e.message : String(e));
       toast({

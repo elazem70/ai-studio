@@ -37,9 +37,9 @@ export async function postWithHeadwearConfirm(
   let r = await post();
   let d = await r.json().catch(() => ({}) as any);
   if (d?.needsConfirmation) {
-    // الأشخاص المتأثرون (تبديل الملابس متعدد الأشخاص): من pairs مباشرة —
-    // والشخص الواحد في تبديل الملابس: مربع افتراضي واحد (index 0).
-    const isSwap = d.service === "garment-swap";
+    // الأشخاص المتأثرون (تبديل الملابس متعدد الأشخاص + خدمة نزع الغطاء
+    // المستقلة headwear-remove): من pairs مباشرة — والشخص الواحد: مربع افتراضي.
+    const isSwap = d.service === "garment-swap" || d.service === "headwear-remove";
     const persons = isSwap
       ? Array.isArray(d.pairs) && d.pairs.length
         ? d.pairs.map((p: any) => ({
