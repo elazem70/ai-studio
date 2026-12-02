@@ -1,0 +1,17 @@
+[
+  {
+    "case": "C-man-suit",
+    "resultUrl": "/results/garment-swap-1796221240094-8rl71i.png",
+    "dims": "864x1152",
+    "applied": [],
+    "verdict": {
+      "anatomyOk": true,
+      "oldOutfitGone": false,
+      "facesPreserved": true,
+      "framingPreserved": true,
+      "singleLayer": true,
+      "overall": "fail",
+      "reason": "The original white t-shirt remains visible under the blazer (as undershirt), which may be intentional layering but the blazer also appears pasted with slightly mismatched skin tones on hands/forearms."
+    }
+  }
+]
