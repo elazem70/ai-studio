@@ -23,21 +23,21 @@ SUBJ=$(git log -1 --format=%s 2>/dev/null) || exit 0
 [ -z "$SUBJ" ] && exit 0
 
 # ---- دفع متين مع تسجيل مرئي (بلاغ المالك 2026-11-16: «الرقم يختفي ويتكرر»):
-# كان الدفع يُبتلع فشله بصمت (|| true) — أي تعديل تاريخ (amend/rebase) يكسر
-# الدفع العادي فتتأخر الفرع أيامًا بينما الوسم وحده يُرفع، فيبدو الرقم
-# مختفيًا على GitHub. الآن: محاولة عادية ثم --force-with-lease عند الرفض،
-# وكل نتيجة تُسجَّل في data/version-hook.log للتشخيص الفوري.
+# كل نتيجة تُسجَّل في data/version-hook.log للتشخيص الفوري. قرار 2026-12-03:
+# بلا أي force — main على GitHub ملك حصري لسلسلة الشجرة النقية.
 PUSHLOG="$P/data/version-hook.log"
 push_main() {
+  # قرار 2026-12-03: main على GitHub ملك حصري لسلسلة الشجرة النقية
+  # (gh-run-chain → gh-push-full). كان هنا سابقاً fallback بـ --force-with-lease
+  # وبإمكانه أن يغطي الشجرة النقية المنقّاة بتاريخ التطوير (حدث فعلاً 2026-12-02
+  # 16:13 وأظهر var/uploads على مستودع عام) — أُزيل. الآن: دفع عادي فقط؛
+  # مع تاريخين غير مرتبطين يفشل بأمان ولا يفسد شيئاً، ووسم الإصدار يعيد
+  # توجيهه gh-push-full (خطوة 6.5) إلى رأس الشجرة النقية بعد كل تشغيل.
   if git push origin main >/dev/null 2>&1; then
     echo "$(date -u +%FT%TZ) OK: main pushed $(git rev-parse --short HEAD 2>/dev/null)" >> "$PUSHLOG"
     return 0
   fi
-  if git push --force-with-lease origin main >/dev/null 2>&1; then
-    echo "$(date -u +%FT%TZ) OK: main force-with-lease pushed (تاريخ أعيدت كتابته؟) $(git rev-parse --short HEAD 2>/dev/null)" >> "$PUSHLOG"
-    return 0
-  fi
-  echo "$(date -u +%FT%TZ) FAIL: main push failed — الرقم قد يتأخر على GitHub حتى الدفع القادم" >> "$PUSHLOG"
+  echo "$(date -u +%FT%TZ) SKIP: main push declined (الشجرة النقية المالكة عبر gh-chain) — $(git rev-parse --short HEAD 2>/dev/null)" >> "$PUSHLOG"
   return 1
 }
 push_tag() {

@@ -105,4 +105,22 @@ echo "[6/6] verify remote..."
 CODE=$(curl -sS -o /dev/null -w "%{http_code}" "${H[@]}" "$API/repos/$REPO/branches/main")
 echo "remote main branch HTTP: $CODE"
 echo "repo url: https://github.com/$REPO (public — secrets sanitized)"
+
+# ---- 6.5 إعادة توجيه وسم الإصدار لرأس الشجرة النقية (2026-12-03):
+# خطاف الإصدار في مستودع التطوير يحرّك وسم v<version> إلى التزامات التطوير
+# ويدفعه فورًا — فيصير الوسم على GitHub يشير لشجرة تطوير فيها صور المستخدمين
+# (var/uploads) وتاريخ غير منقّى. هنا نعيد توجيه وسم الإصدار الحالي إلى HEAD
+# الشجرة النقية وندفعه قسرًا، فيظل الرقم دائمًا على رأس الفرع النقي
+# (طلب المالك 2026-11-15 «الرقم يظهر دائمًا») دون كشف أي شيء.
+STAGE_VER=$(git -C "$S" show HEAD:package.json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version',''))" 2>/dev/null || true)
+if [ -n "$STAGE_VER" ]; then
+  if git -C "$S" tag -f -a "v$STAGE_VER" -m "الإصدار $STAGE_VER — الشجرة النقية المعتمدة" HEAD >/dev/null 2>&1; then
+    if git -C "$S" push --force origin "v$STAGE_VER" >/dev/null 2>&1; then
+      echo "TAG v$STAGE_VER repointed to clean HEAD and pushed"
+    else
+      echo "TAG v$STAGE_VER push failed — الرقم قد يتأخر حتى الدفع القادم"
+    fi
+  fi
+fi
+
 echo "ALL-PUSH-DONE"
