@@ -1,0 +1,17 @@
+[
+  {
+    "case": "D-real-night",
+    "resultUrl": "/results/garment-swap-1796221622508-w0oi8c.png",
+    "dims": "768x1024",
+    "applied": [],
+    "verdict": {
+      "anatomyOk": true,
+      "oldOutfitGone": true,
+      "facesPreserved": true,
+      "framingPreserved": true,
+      "singleLayer": true,
+      "overall": "pass",
+      "reason": "Both women now wear blue dresses cleanly, faces match the source, no leftover outfit parts or artifacts, framing intact."
+    }
+  }
+]
