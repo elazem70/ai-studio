@@ -71,6 +71,24 @@ case "$MODE" in
       apply "$OLD" "$NEW" && echo "$OLD → $NEW ($t)"
     fi
     ;;
+  next)
+    # قرار المالك 2026-11-30 — مخطط عشري لأي تحديث أو تعديل:
+    # الثالث +1؛ عند بلوغه 10 وإضافة جديدة يصفر ويرفع الثاني؛
+    # وعند بلوغ الثاني 10 وإضافة جديدة يصفر ويرفع الأول.
+    # أمثلة: 6.2.10 → 6.3.0 · 6.3.10 → 6.4.0 · 6.10.10 → 7.0.0
+    DRY="${2:-}"
+    OLD=$(cur)
+    a=${OLD%%.*}; rest=${OLD#*.}; b=${rest%%.*}; c=${rest#*.}
+    c=$((c+1))
+    if [ "$c" -gt 10 ]; then c=0; b=$((b+1)); fi
+    if [ "$b" -gt 10 ]; then b=0; a=$((a+1)); fi
+    NEW="$a.$b.$c"
+    if [ "$DRY" = "--dry-run" ]; then
+      echo "$OLD → $NEW (next) [dry]"
+    else
+      apply "$OLD" "$NEW" && echo "$OLD → $NEW (next)"
+    fi
+    ;;
   major|minor|patch)
     DRY="${2:-}"
     OLD=$(cur)

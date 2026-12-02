@@ -57,19 +57,15 @@ case "$SUBJ" in
   *-cron) GUARDED=1 ;;
 esac
 
-# ---- التصنيف + الترقيم (التزامات النظام والإصلاحات لا ترفع الرقم) ----
+# ---- الترقيم (قرار المالك 2026-11-30: مخطط عشري — أي تحديث أو تعديل يرفع
+# الرقم: الثالث +1، وعند بلوغه 10 يصفر ويرفع الثاني، وعند بلوغ الثاني 10
+# يصفر ويرفع الأول — مثال المالك: 6.2.10 → 6.3.0). التزامات النظام والإصدار
+# لا ترفع الرقم، فقط تحرّك العلامة. ----
 if [ "$GUARDED" -eq 0 ]; then
-  OUT=$(bash scripts/bump-version.sh classify "$SUBJ" --dry-run 2>/dev/null) || OUT="no-bump"
-  TYPE=""
-  case "$OUT" in
-    no-bump*) : ;;
-    *major*) TYPE="major" ;;
-    *minor*) TYPE="minor" ;;
-  esac
-  if [ -n "$TYPE" ]; then
-    RESULT=$(bash scripts/bump-version.sh "$TYPE" 2>/dev/null) || RESULT=""
-    NEWVER=$(echo "$RESULT" | awk '{print $3}')
-    if [ -n "$NEWVER" ] && [ -n "$(git status --porcelain package.json 2>/dev/null)" ]; then
+  RESULT=$(bash scripts/bump-version.sh next 2>/dev/null) || RESULT=""
+  NEWVER=$(echo "$RESULT" | awk '{print $3}')
+  TYPE="next"
+  if [ -n "$NEWVER" ] && [ -n "$(git status --porcelain package.json 2>/dev/null)" ]; then
       unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES 2>/dev/null || true
       git add package.json
       git commit -m "[version] bump to $NEWVER — $TYPE ($SUBJ)" >/dev/null 2>&1 || true
