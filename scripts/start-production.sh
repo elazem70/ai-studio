@@ -44,7 +44,17 @@ if [ ! -f .next/standalone/server.js ]; then
   STALE=1
 # rebuild if any source file is newer than the last build
 elif [ -n "$(find src public package.json next.config.ts -newer .next/standalone/server.js -type f 2>/dev/null | head -1)" ]; then
-  STALE=1
+  # بصمة المحتوى (2026-12-03): استعادة لقطة الجلسة تعيد ضبط الأزمنة فتصبح
+  # src "أحدث" من البناء رغم أن الكود لم يتغيّر — كان هذا يعيد البناء الكامل
+  # (~5 د) في كل إقلاع وتبقى المعاينة ميتة بلا سبب. إن كانت بصمة HEAD وحالة
+  # الكود مطابقة لما بُني عليه → أعد استخدام البناء فورًا (إقلاع سريع).
+  # أي تعديل حقيقي في الكود يكسر البصمة → بناء طبيعي كما كان.
+  if [ "$(bash scripts/build-stamp.sh check 2>/dev/null)" = "MATCH" ]; then
+    echo "[start-production] mtimes newer but build stamp matches HEAD — reusing build (fast boot)"
+    STALE=0
+  else
+    STALE=1
+  fi
 fi
 
 # ---- 2. BUILD-INTEGRITY CHECK: the build itself must contain the routes ----
@@ -183,6 +193,8 @@ if [ "$STALE" = "1" ]; then
     fi
   fi
   restore_pkgs
+  # ختم البناء الناجح — أساس الإقلاع السريع في الدورة القادمة
+  bash scripts/build-stamp.sh write
 fi
 
 # ---- 3. standalone needs static assets copied next to server.js ----
