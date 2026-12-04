@@ -1,6 +1,6 @@
 {
   "name": "nextjs_tailwind_shadcn_ts",
-  "version": "6.3.9",
+  "version": "6.3.10",
   "private": true,
   "scripts": {
     "dev": "bash scripts/start-production.sh 2>&1 | tee server.log",
