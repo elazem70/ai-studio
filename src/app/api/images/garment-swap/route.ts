@@ -120,6 +120,21 @@ async function detectPersons(absPath: string): Promise<PersonBox[]> {
   return data.persons ?? [];
 }
 
+/** كشف الأشخاص على صورة في الذاكرة (data URL) — للفحص اللوني الحتمي على
+ *  الناتج: الصندوق يُقاس على موقع الشخص في النتيجة نفسها لا في المصدر،
+ *  فلا تتأثر القياسات بأي إزاحة/تكبير طفيف في إطار النتيجة. */
+async function detectPersonsDataUrl(dataUrl: string): Promise<PersonBox[]> {
+  const res = await fetch(`${MINI_SERVICE_URL}/detect-persons`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ image: dataUrl }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.ok) throw new Error(data?.error || "person detection failed");
+  return data.persons ?? [];
+}
+
 /* ============================================================================
  * FACE LOCK — قفل ملامح الوجوه (طلب المالك 2026-11-28):
  * «منطقة الوجه لا تبدل ولا تعدل فيها أي شيء — يمكن تغيير الشعر أو غطاء
@@ -672,6 +687,233 @@ const VERIFY_OK: SwapVerification = {
   anatomyChanged: false, framingChanged: false,
 };
 
+/* ============================================================================
+ * COLOR AUDIT (حتمي 2026-12-04 — بلاغ المالك «مصدر شخصان + مرجعان: الشخص
+ * الأول خرج بخليط مرجعين والثاني لم يُبدَّل والفحص البصري قال OK»):
+ * فحص VLM واحد يجمع كل الأشخاص في جواب واحد فهالوس «كل شيء سليم» ومرّر
+ * نتيجة فاشلة. هذه الطبقة لا تسأل نموذجًا: تقيس توزيع عائلات الألوان في
+ * حزام جسم كل شخص مُربوط (من أسفل الوجه حتى الورك) قبل/بعد على نفس
+ * المشهد، وتُخرج إشارات:
+ *   stillOriginal — التوزيع بعد ≈ قبل → الشخص لم يُبدَّل إطلاقًا
+ *   missingRef    — عائلة لون المرجع المربوط غائبة عن حزام الشخص
+ *   foreignRef    — عائلة لون مرجع شخص آخر «ظهرت حديثًا» في حزام هذا
+ *                   الشخص (الخليط المرجعي: أعلى من مرجع آخر)
+ * قاعدة الظهور الجديد (فرق قبل/بعد) تلغي أثر الخلفية المشتركة، والحتمية
+ * تلغي الهلوسة — تنطبق على كل محاولة والفحص النهائي والأرضية الأخيرة.
+ * ========================================================================== */
+type HueHist = Record<string, number>;
+
+type SwapAuditItem = {
+  sourceIndex: number;
+  who: string;
+  bbox: [number, number, number, number];
+  /** توزيع عائلات لون رقعة المرجع المربوط (خلفية بيضاء/شفافة مهملة). */
+  refHist: HueHist | null;
+  /** رقعة المرجع للأرضية الحتمية عند فشل كل الإصلاحات. */
+  refGarmentUrl: string | null;
+  garment: string;
+};
+
+type SwapAuditFlag = {
+  sourceIndex: number;
+  who: string;
+  stillOriginal: boolean;
+  missingRef: boolean;
+  /** صاحب المرجع الأجنبي إن خرج هذا الشخص بخليط مرجعي. */
+  foreignRef: string | null;
+  detail: string;
+};
+
+/** عائلة لونية خشنة من RGB — أكثر استقرارًا مع تغيّر الإضاءة من القنوات الخام. */
+function rgbToColorFamily(r: number, g: number, b: number): string {
+  const rn = r / 255, gn = g / 255, bn = b / 255;
+  const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  const d = max - min;
+  const s = d <= 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  if (s < 0.13) return l < 0.16 ? "black" : l > 0.86 ? "white" : "gray";
+  let h: number;
+  if (max === rn) h = 60 * (((gn - bn) / d) % 6);
+  else if (max === gn) h = 60 * ((bn - rn) / d + 2);
+  else h = 60 * ((rn - gn) / d + 4);
+  if (h < 0) h += 360;
+  if (l < 0.32 && h >= 14 && h <= 52) return "brown";
+  if (l >= 0.55 && (h >= 315 || h < 18)) return "pink";
+  if (h >= 340 || h < 16) return "red";
+  if (h < 46) return "orange";
+  if (h < 68) return "yellow";
+  if (h < 160) return "green";
+  if (h < 196) return "cyan";
+  if (h < 252) return "blue";
+  if (h < 290) return "purple";
+  if (h < 315) return "magenta";
+  return "pink";
+}
+
+async function imageBufferFromUrl(url: string): Promise<Buffer | null> {
+  try {
+    if (url.startsWith("data:")) return Buffer.from(url.slice(url.indexOf(",") + 1), "base64");
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/** توزيع عائلات الألوان داخل منطقة (bbox normalized) — نسبة 0..1 لكل عائلة. */
+async function hueHistRegion(
+  dataUrl: string,
+  bbox: [number, number, number, number],
+  opts?: { skipLightNeutral?: boolean }
+): Promise<HueHist | null> {
+  try {
+    const buf = await imageBufferFromUrl(dataUrl);
+    if (!buf) return null;
+    const img = sharp(buf);
+    const meta = await img.metadata();
+    const W = meta.width ?? 0, H = meta.height ?? 0;
+    if (!W || !H) return null;
+    const [nx1, ny1, nx2, ny2] = bbox;
+    // حزام الجسم: من 30% (أسفل الوجه) حتى 72% (الورك) من صندوق الشخص —
+    // يُبقي الوجه وغطاء الرأس والقدمان خارج القياس.
+    const x1 = Math.max(0, Math.floor(Math.min(nx1, nx2) * W));
+    const x2 = Math.min(W, Math.ceil(Math.max(nx1, nx2) * W));
+    const y1 = Math.max(0, Math.floor((ny1 + 0.30 * (ny2 - ny1)) * H));
+    const y2 = Math.min(H, Math.ceil((ny1 + 0.72 * (ny2 - ny1)) * H));
+    if (x2 - x1 < 4 || y2 - y1 < 4) return null;
+    const { data } = await img
+      .clone()
+      .extract({ left: x1, top: y1, width: x2 - x1, height: y2 - y1 })
+      .resize(56, 56, { fit: "fill" })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const hist: HueHist = {};
+    const px = data.length / 4;
+    for (let i = 0; i < px; i++) {
+      if (data[i * 4 + 3] < 40) continue; // شفاف (خارج رقعة المرجع)
+      const fam = rgbToColorFamily(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
+      if (opts?.skipLightNeutral && (fam === "white" || fam === "gray")) continue;
+      hist[fam] = (hist[fam] ?? 0) + 1;
+    }
+    const total = Object.values(hist).reduce((a, b) => a + b, 0);
+    if (total <= 0) return null;
+    for (const k of Object.keys(hist)) hist[k] = hist[k] / total;
+    return hist;
+  } catch {
+    return null;
+  }
+}
+
+function histOverlap(a: HueHist, b: HueHist): number {
+  let s = 0;
+  for (const k of Object.keys(a)) s += Math.min(a[k], b[k] ?? 0);
+  return s;
+}
+
+function topFamilies(h: HueHist, count = 2): Array<{ fam: string; share: number }> {
+  return Object.entries(h)
+    .sort((x, y) => y[1] - x[1])
+    .slice(0, count)
+    .map(([fam, share]) => ({ fam, share }));
+}
+
+/** قصّ التداخل الأفقي بين صناديق الأشخاص المتجاوسين: الحدود الفاصلة
+ *  منتصف المسافة بين مركزي الشخصين — يمنع تسرب ألوان الشخص المجاور
+ *  داخل حزام قياس الشخص الآخر (السبب الأول للإشارات الكاذبة). */
+function clipOverlappingBoxes(persons: PersonBox[]): PersonBox[] {
+  const sorted = [...persons].sort(
+    (a, b) => (a.bbox[0] + a.bbox[2]) / 2 - (b.bbox[0] + b.bbox[2]) / 2
+  );
+  const out = sorted.map((p) => ({ ...p, bbox: [...p.bbox] as [number, number, number, number] }));
+  for (let i = 0; i < out.length - 1; i++) {
+    const a = out[i], b = out[i + 1];
+    const mid = ((a.bbox[0] + a.bbox[2]) / 2 + (b.bbox[0] + b.bbox[2]) / 2) / 2;
+    if (a.bbox[2] > mid) a.bbox[2] = mid;
+    if (b.bbox[0] < mid) b.bbox[0] = mid;
+  }
+  return out;
+}
+
+/**
+ * الفحص اللوني الحتمي لكل الأشخاص المربوطين — إشارة لكل شخص: لم يُبدَّل /
+ * مرجعه غائب / يحمل خليطًا من مرجع آخر. "unmeasured" تعني تعذّر القياس
+ * (صورة غير مقروءة) — لا يحجب التسليم ويعود الحكم للفحص البصري.
+ * صندوق القياس "بعد": يُعاد كشفه على النتيجة نفسها ومطابقته موضعيًا
+ * (الأيسر للأيسر…) حتى لا تخدع الإزاحة الطفيفة للإطار القياسات؛ وعند
+ * تعذر الكشف أو اختلاف العدد يُستخدم صندوق المصدر كما هو.
+ */
+async function auditSwapColors(
+  baselineDataUrl: string,
+  resultDataUrl: string,
+  items: SwapAuditItem[],
+  srcPersons: PersonBox[]
+): Promise<SwapAuditFlag[]> {
+  const out: SwapAuditFlag[] = [];
+  // صناديق المصدر مع قصّ التداخل (جانب القياس "قبل")
+  const preBoxes = clipOverlappingBoxes(srcPersons);
+  // صناديق النتيجة: إعادة كشف حتمية على الناتج نفسه (fail-open للمصدر)
+  let postBoxes: PersonBox[] = [];
+  try {
+    const detected = await detectPersonsDataUrl(resultDataUrl);
+    if (detected.length === srcPersons.length) {
+      postBoxes = clipOverlappingBoxes(detected);
+    }
+  } catch { /* تعذر الكشف → صناديق المصدر */ }
+  for (const it of items) {
+    const flag: SwapAuditFlag = {
+      sourceIndex: it.sourceIndex, who: it.who,
+      stillOriginal: false, missingRef: false, foreignRef: null, detail: "unmeasured",
+    };
+    try {
+      const preBox = preBoxes[it.sourceIndex]?.bbox ?? it.bbox;
+      const postBox = postBoxes[it.sourceIndex]?.bbox ?? preBox;
+      const pre = await hueHistRegion(baselineDataUrl, preBox);
+      const post = await hueHistRegion(resultDataUrl, postBox);
+      if (!pre || !post) { out.push(flag); continue; }
+      const overlap = histOverlap(pre, post);
+      // عتبة 0.68 (معايرة على بلاغ 2026-12-04): غير المبدَّل سجّل 0.80+
+      // والمبدَّل سليمًا 0.33-0.50 في نفس المشهد — الفجوة واسعة والوسط آمن.
+      flag.stillOriginal = overlap >= 0.68;
+      const refTop = it.refHist ? topFamilies(it.refHist, 2) : [];
+      // العائلات المحايدة (أسود/رمادي/أبيض) لا تُتتبَّع حتميًا في المشاهد
+      // الليلية — حكمها يبقى للفحص البصري.
+      const trackable = refTop.filter((t) => t.fam !== "black" && t.fam !== "gray" && t.fam !== "white");
+      flag.missingRef = trackable.length > 0 && Math.max(...trackable.map((t) => post[t.fam] ?? 0)) < 0.10;
+      const refFams = new Set(refTop.map((t) => t.fam));
+      for (const other of items) {
+        if (other.sourceIndex === it.sourceIndex || !other.refHist) continue;
+        const ofam = topFamilies(other.refHist, 1)[0];
+        if (!ofam || refFams.has(ofam.fam)) continue; // نفس عائلة مرجعه ليس خليطًا مميزًا
+        const preShare = pre[ofam.fam] ?? 0;
+        const postShare = post[ofam.fam] ?? 0;
+        // قاعدة الظهور الجديد: كتلة المرجع الأجنبي ≥ 12% وزيادتها عن قبل
+        // ≥ 8 نقاط — يلغي أثر أي لون كان في ملابسه الأصلية مسبقًا.
+        if (postShare >= 0.12 && postShare - preShare >= 0.08) {
+          flag.foreignRef = other.who;
+          flag.detail =
+            `band overlap ${(overlap * 100).toFixed(0)}%` +
+            `${flag.stillOriginal ? " — UNCHANGED (original outfit still on)" : ""}` +
+            `${flag.missingRef ? " — mapped-ref color family missing" : ""}` +
+            ` — foreign ${ofam.fam} ${(postShare * 100).toFixed(0)}% (was ${(preShare * 100).toFixed(0)}%) from ${other.who}`;
+          break;
+        }
+      }
+      if (flag.detail === "unmeasured") {
+        const bits: string[] = [];
+        if (flag.stillOriginal) bits.push(`band overlap ${(overlap * 100).toFixed(0)}% — UNCHANGED (original outfit still on)`);
+        if (flag.missingRef) bits.push("mapped-ref color family missing (<10%)");
+        flag.detail = bits.length ? bits.join(" + ") : `overlap ${(overlap * 100).toFixed(0)}% — swapped OK`;
+      }
+    } catch (e) {
+      flag.detail = `audit error: ${(e as Error)?.message ?? "unknown"}`;
+    }
+    out.push(flag);
+  }
+  return out;
+}
+
 /** هدف تحقق واحد: شخص موضعي + وصف قطعته الجديدة + قصاصة بصرية اختيارية. */
 type VerifyTarget = { who: string | null; garment: string; crop?: string };
 
@@ -730,7 +972,7 @@ Evaluate:
 8. ANATOMY CHECK (limb-safety gate): the person's body anatomy must NOT be deformed in Image 2 compared to Image 1 — melted or fused limbs, stretched or unnaturally bent arms, twisted or duplicated arms/hands, extra or missing limbs, deformed hands, wrong number of fingers, broken shoulders or neck. Judge EVERY limb and hand carefully; mark anatomyChanged=true only when a limb or hand is actually deformed.
 9. FRAMING CHECK (frame stability): Image 2 must keep the SAME framing as Image 1 — no zoom-in, no zoom-out, no tighter crop, no re-framing. Same scene and camera position: if people appear larger/closer, or body parts or background edges visible in Image 1 are cut off in Image 2, mark framingChanged=true — even if the faces look identical.
 
-Output JSON only:
+${multi ? `TARGET-LEVEL OUTPUT: for EACH numbered TARGET PERSON above add one entry to "targets": person = their number, swapped = true ONLY if that exact person now wears the described new garment, matchesDesign = false if what they wear belongs to a different target person or a wrong design/color.\n` : ""}Output JSON only:
 {
   "targetNotSwapped": true/false,
   "wrongPerson": true/false,
@@ -740,6 +982,7 @@ Output JSON only:
   "identityPreserved": true/false,
   "anatomyChanged": true/false,
   "framingChanged": true/false,
+  "targets": [{"person": 1, "swapped": true, "matchesDesign": true}],
   "score": 0-100,
   "reason": "one sentence explanation — name the failing person/check"
 }`,
@@ -760,14 +1003,35 @@ Output JSON only:
     if (jsonMatch) {
       try {
         const parsed = JSON.parse(jsonMatch[0]);
+        // مخرجات لكل شخص على حدة (2026-12-04 — بلاغ «الفحص قال OK» الكاذب):
+        // جواب مجمّع واحد قابل للهلوسة؛ قائمة targets تُجبر الفاحص على حكم
+        // صريح لكل شخص مُربوط — أي "swapped:false" يُسقط النتيجة مباشرة.
+        let tNotSwapped = !!parsed.targetNotSwapped;
+        let wrongPerson = !!parsed.wrongPerson;
+        const targetNotes: string[] = [];
+        const tlist: Array<any> = Array.isArray(parsed.targets) ? parsed.targets : [];
+        for (const t of tlist) {
+          if (!t) continue;
+          const pNo = Number(t.person) || 0;
+          if (t.swapped === false) {
+            tNotSwapped = true;
+            targetNotes.push(`person ${pNo}: NOT swapped`);
+          }
+          if (t.matchesDesign === false) {
+            wrongPerson = true;
+            targetNotes.push(`person ${pNo}: wrong design/garment`);
+          }
+        }
         return {
           score: Number(parsed.score) || 0,
-          reason: parsed.reason || "unknown",
+          reason: targetNotes.length
+            ? `${parsed.reason || "unknown"} [${targetNotes.join("; ")}]`
+            : (parsed.reason || "unknown"),
           oldOutfitVisible: !!parsed.oldOutfitVisible,
-          wrongPerson: !!parsed.wrongPerson,
+          wrongPerson,
           identityPreserved: parsed.identityPreserved !== false,
           otherPersonsChanged: !!parsed.otherPersonsChanged,
-          targetNotSwapped: !!parsed.targetNotSwapped,
+          targetNotSwapped: tNotSwapped,
           collarShadow: !!parsed.collarShadow,
           anatomyChanged: !!parsed.anatomyChanged,
           framingChanged: !!parsed.framingChanged,
@@ -1287,12 +1551,16 @@ async function runSwapPipeline(
   // جملة KEEP PREVIOUS SWAPS تُلزم النموذج بعدم إرجاع المبدّلين سابقًا،
   // والفحص التراكمي يقارن بالصورة الأصلية بقائمة كل المبدّلين حتى الآن.
   // crop = القصاصة البصرية للشخص (مطابقة بالوجه لا بالعدّ).
-  const swappedSoFar: Array<{ who: string; garment: string; crop?: string }> = [];
+  const swappedSoFar: Array<{ sourceIndex: number; who: string; garment: string; crop?: string }> = [];
 
   // فشل الأمان (بلاغ المالك 2026-11-29 «نتائج أسوأ»): الأشخاص الذين فشلت
   // كل محاولاتهم في فحص الجودة — سُلّموا دون أي تغيير بدل ناتج مشوَّه
   // معروف الرفض، وسيحاول الفحص النهائي إصلاحهم في تمريرة موحّدة.
-  const pendingSwaps: Array<{ who: string; garment: string; crop?: string }> = [];
+  const pendingSwaps: Array<{ sourceIndex: number; who: string; garment: string; crop?: string }> = [];
+
+  // عناصر الفحص اللوني الحتمي (2026-12-04): صندوق كل شخص + توزيع لون رقعة
+  // مرجعه — يُبنى مرة واحدة لكل ربط ويُستخدم في المحاولات والفحص النهائي.
+  const swapAuditItems: SwapAuditItem[] = [];
 
   // الأشخاص الذين سُلّمت تركيبتهم الحتمية (بكسلات المرجع الحقيقية) بعد فشل
   // تنسيق AI — تُبلَّغ في warnings حتى يعرف المالك أن الدمج البصري بقي بسيطًا.
@@ -1305,6 +1573,17 @@ async function runSwapPipeline(
     if (!sp) continue;
     const refInfo = await getGarment(mp.refImage, mp.refIndex);
     if (!refInfo.garmentUrl) continue;
+
+    // عنصر الفحص اللوني الحتمي: توزيع عائلات لون رقعة المرجع المربوط
+    const auditItem: SwapAuditItem = {
+      sourceIndex: mp.sourceIndex,
+      who: multiPerson ? (personPositionName(sp, srcPersons) ?? `person ${mp.sourceIndex + 1}`) : "person",
+      bbox: sp.bbox,
+      refHist: await hueHistRegion(refInfo.garmentUrl, [0, 0, 1, 1], { skipLightNeutral: true }),
+      refGarmentUrl: refInfo.garmentUrl,
+      garment: refInfo.description,
+    };
+    swapAuditItems.push(auditItem);
 
     const targetClause = multiPerson ? buildTargetClause(sp, srcPersons) : "";
     // قصاصة الهدف البصرية (كتف-لكاحل من الصورة الأصلية) — تُرسل صورة
@@ -1632,6 +1911,28 @@ async function runSwapPipeline(
         cumulativeTargets,
         srcPersons.length
       );
+      // بوابة لونية حتمية لكل محاولة (2026-12-04): أي شخص مُربوط ما يزال
+      // بملابسه الأصلية أو يحمل لون مرجع غيره = فشل بغض النظر عن رأي الفاحص
+      // البصري — تُغلق ثغرة «الفحص قال OK» الكاذبة.
+      let auditFailed = false;
+      let auditDetail = "";
+      try {
+        const audIdx = new Set<number>([mp.sourceIndex, ...swappedSoFar.map((s) => s.sourceIndex)]);
+        const attemptAudit = await auditSwapColors(
+          verifyBaseline,
+          attemptDataUrl,
+          swapAuditItems.filter((x) => audIdx.has(x.sourceIndex)),
+          srcPersons
+        );
+        const auditBad = attemptAudit.filter((a) => a.stillOriginal || a.missingRef || a.foreignRef);
+        if (auditBad.length) {
+          auditFailed = true;
+          auditDetail = auditBad.map((a) => `${a.who}: ${a.detail}`).join(" | ");
+          console.warn(`[garment-swap] color-audit mapping ${mappingNo} attempt ${attempts}: ${auditDetail}`);
+        }
+      } catch (e) {
+        console.warn("[garment-swap] color-audit skipped:", (e as Error)?.message);
+      }
       const failed =
         verification.oldOutfitVisible ||
         verification.wrongPerson ||
@@ -1640,11 +1941,12 @@ async function runSwapPipeline(
         verification.collarShadow ||
         verification.anatomyChanged ||
         verification.framingChanged ||
+        auditFailed ||
         !verification.identityPreserved;
       if (failed && attempts < 3) {
         lastRejected = true;
         console.warn(
-          `[garment-swap] verification failed (attempt ${attempts}): ${verification.reason}` +
+          `[garment-swap] verification failed (attempt ${attempts}): ${auditDetail || verification.reason}` +
             `${verification.wrongPerson ? " [wrong-person]" : ""}` +
             `${verification.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
             `${verification.targetNotSwapped ? " [target-not-swapped]" : ""}` +
@@ -1691,6 +1993,7 @@ async function runSwapPipeline(
         // (شخص بملابسه الأصلية في قائمة «المبدّلين» يُسقط كل نتائج التمريرة
         // التالية في الفحص) — يُدرج في pendingSwaps للإصلاح النهائي.
         pendingSwaps.push({
+          sourceIndex: mp.sourceIndex,
           who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
           garment: refInfo.description,
           crop: targetCrop ?? undefined,
@@ -1706,6 +2009,7 @@ async function runSwapPipeline(
         // سجّل هذا الشخص كمبدّل (قائمة KEEP PREVIOUS SWAPS للتمريرة التالية):
         // التركيبة الحتمية تضع الملابس فعلًا على الشخص — الفحص النهائي يتحقق.
         swappedSoFar.push({
+          sourceIndex: mp.sourceIndex,
           who: multiPerson ? (personPositionName(sp, srcPersons) ?? "target person") : "person",
           garment: refInfo.description,
           crop: targetCrop ?? undefined,
@@ -1749,8 +2053,19 @@ async function runSwapPipeline(
         allTargets.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
         srcPersons.length
       );
-      if (!finalCheck.targetNotSwapped && !finalCheck.otherPersonsChanged && !finalCheck.wrongPerson) {
-        console.log(`[garment-swap] final check round ${round}: ALL ${allTargets.length} mapped person(s) swapped — OK`);
+      // بوابة لونية حتمية على الناتج النهائي (بلاغ 2026-12-04 «2 أشخاص/2
+      // مرجعان: خليط + شخص لم يُبدل والفحص قال OK»): حكم VLM المجمّع
+      // وحده يمرّر نتائج فاشلة — الفحص المُجمّع = VLM لكل شخص + قياس لوني.
+      const auditFlags = await auditSwapColors(
+        verifyBaseline,
+        currentImg.dataUrl,
+        swapAuditItems,
+        srcPersons
+      ).catch(() => [] as SwapAuditFlag[]);
+      const flagged = auditFlags.filter((f) => f.stillOriginal || f.missingRef || f.foreignRef);
+      const vlmBad = finalCheck.targetNotSwapped || finalCheck.otherPersonsChanged || finalCheck.wrongPerson;
+      if (!vlmBad && !flagged.length) {
+        console.log(`[garment-swap] final check round ${round}: ALL ${allTargets.length} mapped person(s) swapped — OK (VLM + color-audit)`);
         break;
       }
       console.warn(
@@ -1758,17 +2073,27 @@ async function runSwapPipeline(
           `${finalCheck.targetNotSwapped ? " [target-not-swapped]" : ""}` +
           `${finalCheck.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
           `${finalCheck.anatomyChanged ? " [anatomy]" : ""}` +
-          `${finalCheck.framingChanged ? " [framing]" : ""} — repair pass(es)`
+          `${finalCheck.framingChanged ? " [framing]" : ""} — repair pass(es)` +
+          (flagged.length ? ` | color-audit: ${flagged.map((f) => `${f.who}: ${f.detail}`).join(" | ")}` : "")
       );
-      if (!finalCheck.targetNotSwapped) break; // لا إصلاح بلا أشخاص مفقودين
+      if (!finalCheck.targetNotSwapped && !flagged.length) break; // لا إصلاح بلا أشخاص مفقودين
+
+      // أهداف الإصلاح: المعلّقون أولًا ثم الموسومون حتميًا من الفحص اللوني
+      // — لا نعيد تمريير الجميع فنجنّب إفساد الأشخاص السليمين، وإن لم يوجد
+      // أي تسمية حتمية والفحص البصري مُرجعًا فنُصلح كل الأهداف.
+      const repairIdxs = new Set<number>(pendingSwaps.map((s) => s.sourceIndex));
+      flagged.forEach((f) => repairIdxs.add(f.sourceIndex));
+      if (!repairIdxs.size) allTargets.forEach((s) => repairIdxs.add(s.sourceIndex));
+      const repairTargets = allTargets.filter((s) => repairIdxs.has(s.sourceIndex));
+      if (!repairTargets.length) break;
 
       // تمريرة إصلاح واحدة تجمع كل الأشخاص المفقودين في طلب واحد
       // (النموذج يطبّق التغيير على كل المذكورين معًا — بدل تمريرة لكل
       // شخص تعيد النموذج فيها إفساد غيرهم).
-      const missingClause = allTargets
+      const missingClause = repairTargets
         .map((s, i) => `- TARGET PERSON ${i + 1} (identified by the face in their close-up crop image${s.crop ? " — Image " + (2 + i) : ""}) MUST be wearing: ${(s.garment || "the new garment").slice(0, 120)}`)
         .join("\n");
-      const repairCrops = allTargets.map((s) => s.crop).filter(Boolean) as string[];
+      const repairCrops = repairTargets.map((s) => s.crop).filter(Boolean) as string[];
       const repairPrompt = `Photo editing task: this multi-person photo has been partially edited. COMPLETE THE OUTFIT SWAPS — the following person(s) are STILL WEARING THEIR ORIGINAL OUTFIT and must be dressed in their new garments NOW:
 
 ${missingClause}
@@ -1808,27 +2133,67 @@ FAILURE CONDITION: any listed person still wearing their original outfit = FAILE
           ? await sharp(Buffer.from(restored.image.slice(restored.image.indexOf(",") + 1), "base64")).png().toBuffer()
           : edited;
         const repairDataUrl = `data:image/png;base64,${repairBuf.toString("base64")}`;
-        // اقبل الإصلاح فقط إذا اجتاز الفحص التراكمي (وإلا تبقى النتيجة الأفضل):
+        // اقبل الإصلاح فقط إذا اجتاز الفحص التراكمي + الفحص اللوني الحتمي
+        // للأشخاص المُصلَّحين (وإلا تبقى النتيجة الأفضل):
         const repairCheck = await verifySwapResult(
           zai,
           repairDataUrl,
           verifyBaseline,
-          allTargets.map((s) => ({ who: s.who, garment: s.garment })),
+          repairTargets.map((s) => ({ who: s.who, garment: s.garment, crop: s.crop })),
           srcPersons.length
         );
+        const repairAudit = await auditSwapColors(
+          verifyBaseline,
+          repairDataUrl,
+          swapAuditItems.filter((x) => repairIdxs.has(x.sourceIndex)),
+          srcPersons
+        ).catch(() => [] as SwapAuditFlag[]);
+        const repairAuditBad = repairAudit.filter((a) => a.stillOriginal || a.missingRef || a.foreignRef);
         const repairWorse =
-          repairCheck.targetNotSwapped || repairCheck.otherPersonsChanged || repairCheck.wrongPerson || !repairCheck.identityPreserved;
+          repairCheck.targetNotSwapped || repairCheck.otherPersonsChanged || repairCheck.wrongPerson ||
+          !repairCheck.identityPreserved || repairAuditBad.length > 0;
         if (!repairWorse) {
           resultBuf = repairBuf;
           currentImg = { dataUrl: repairDataUrl, w: sendImg.w, h: sendImg.h };
           console.log(`[garment-swap] repair round ${round}: accepted`);
         } else {
-          console.warn(`[garment-swap] repair round ${round}: still incomplete (${repairCheck.reason}) — keeping current result`);
+          console.warn(`[garment-swap] repair round ${round}: still incomplete (${repairCheck.reason}${repairAuditBad.length ? " | " + repairAuditBad.map((a) => `${a.who}: ${a.detail}`).join(" | ") : ""}) — keeping current result`);
         }
       } catch (e) {
         console.warn("[garment-swap] repair pass failed (keeping current result):", (e as Error)?.message);
         break;
       }
+    }
+
+    // ── أرضية حتمية أخيرة (2026-12-04 — بلاغ «الشخص الثاني لم يُبدل») ──
+    // بعد كل جولات الإصلاح: أي شخص مُربوط ما يزال بملابسه الأصلية أو
+    // مرجعه غائب أو يحمل خليط مرجعين — تُوضع عليه رقعة مرجعه الحقيقية
+    // (بكسلات فعلية موضعها الصحيح مع نقل لون/إضاءة المشهد) بدل أن يُشحن
+    // شخص بلا تبديل. حتمية 100% ولا تعتمد على أي نموذج توليدي.
+    try {
+      const finalAudit = await auditSwapColors(verifyBaseline, currentImg.dataUrl, swapAuditItems, srcPersons);
+      const floorItems = finalAudit.filter((f) => f.stillOriginal || f.missingRef || f.foreignRef);
+      for (const f of floorItems) {
+        const item = swapAuditItems.find((x) => x.sourceIndex === f.sourceIndex);
+        if (!item?.refGarmentUrl) {
+          console.warn(`[garment-swap] composite floor skipped for ${f.who}: no reference garment patch`);
+          continue;
+        }
+        const comp = await compositeGarment(currentImg.dataUrl, item.refGarmentUrl, item.bbox);
+        if (!comp) {
+          console.warn(`[garment-swap] composite floor unavailable for ${f.who} — keeping current result`);
+          continue;
+        }
+        const compBuf = await sharp(
+          Buffer.from(comp.slice(comp.indexOf(",") + 1), "base64")
+        ).resize(sendImg.w, sendImg.h, { fit: "fill", kernel: "lanczos3" }).png().toBuffer();
+        resultBuf = compBuf;
+        currentImg = { dataUrl: comp, w: sendImg.w, h: sendImg.h };
+        compositeNotes.push({ who: item.who, garment: item.garment });
+        console.warn(`[garment-swap] composite FLOOR applied for ${item.who} (${f.detail}) — real reference pixels placed`);
+      }
+    } catch (e) {
+      console.warn("[garment-swap] composite floor skipped:", (e as Error)?.message);
     }
   }
 
