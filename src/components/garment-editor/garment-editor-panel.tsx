@@ -1690,6 +1690,23 @@ function GarmentSwapFromRef({
   const [swapProgress, setSwapProgress] = useState<string | null>(null);
   const lastDetect = useRef<{ source: string; ref: string; result: string }>({ source: "", ref: "", result: "" });
 
+  // طريقة التبديل (طلب المالك 2026-12-04: استخدام النسخة القديمة المجرّبة):
+  // «classic» = النظام القديم العامل (لقطة 2026-11-03 — ما قبل شهر) عبر
+  // /api/images/garment-swap-classic — نفس خطوات cloud-ai-adapter حرفيًا.
+  // «advanced» = المسار المطوّر الحالي (فحص شامل + جولتا إصلاح + سؤال نزع
+  // الغطاء بعد النتيجة). الاختيار يُحفظ محليًا وافتراضه القديمة المجرّبة.
+  const [swapMethod, setSwapMethod] = useState<"classic" | "advanced">("classic");
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("garment-swap-method");
+      if (saved === "classic" || saved === "advanced") setSwapMethod(saved);
+    } catch { /* ignore */ }
+  }, []);
+  const setSwapMethodSaved = (m: "classic" | "advanced") => {
+    setSwapMethod(m);
+    try { window.localStorage.setItem("garment-swap-method", m); } catch { /* ignore */ }
+  };
+
   // Detect persons (torso boxes) whenever either image changes
   const detectPersons = async (imgPath: string): Promise<GarmentPersonBox[]> => {
     try {
@@ -1779,6 +1796,10 @@ function GarmentSwapFromRef({
     if (!reference || !mappings.length) return;
     if (!resultActive && !source) return;
     setBusy(true);
+    // اختيار الطريقة: الكلاسيكية (المجرّبة قبل شهر) أو المطوّرة — نفس الحمولة
+    // والاستقصاء، يتغير المسار فقط وسلوك ما بعد النتيجة.
+    const classic = swapMethod === "classic";
+    const endpoint = classic ? "/api/images/garment-swap-classic" : "/api/images/garment-swap";
     // وضع غير متزامن + استقصاء (نفس تدفق شريط التحكم): المهمة تعمل في
     // الخلفية فلا يقتلها مهلة الوكيل، والتقدم يظهر حيًا أثناء العمل.
     try {
@@ -1794,12 +1815,13 @@ function GarmentSwapFromRef({
         sourcePath: resultActive && result ? result.url : (source!.path || source!.url),
         garmentPath: reference.path || reference.url,
         mappings,
-        // فصل المرحلتين (تصميم المالك 2026-12-03): التبديل فقط هنا والأغطية
-        // تبقى — سؤال النزع يظهر بعد ظهور النتيجة (headwear-remove مستقلة).
-        keepHeadwear: true,
+        // فصل المرحلتين (تصميم المالك 2026-12-03) في الطريقة المطوّرة فقط:
+        // التبديل فقط هنا والأغطية تبقى — سؤال النزع بعد ظهور النتيجة.
+        // الكلاسيكية بلا هذا الحقل أصلًا (المسار القديم يتجاهله).
+        ...(classic ? {} : { keepHeadwear: true }),
         async: true,
       };
-      const confirmFlow = await postWithHeadwearConfirm("/api/images/garment-swap", swapBody);
+      const confirmFlow = await postWithHeadwearConfirm(endpoint, swapBody);
       if (!confirmFlow) {
         // المالك أجاب «إلغاء» في نافذة غطاء الرأس — إيقاف نظيف بلا فشل كاذب.
         toast({
@@ -1833,7 +1855,7 @@ function GarmentSwapFromRef({
       let firstResultUrl: string | null = null;
       while (Date.now() < deadline) {
         await new Promise((res) => setTimeout(res, 2500));
-        const pr = await fetch(`/api/images/garment-swap?jobId=${encodeURIComponent(d.jobId)}`);
+        const pr = await fetch(`${endpoint}?jobId=${encodeURIComponent(d.jobId)}`);
         const pj = await pr.json().catch(() => ({}));
         if (!pr.ok) {
           if (pr.status === 404) throw new Error(pj.message || pj.error || "job lost");
@@ -1870,7 +1892,8 @@ function GarmentSwapFromRef({
       // لا سؤال أصلًا. فشل المرحلة لا يمس نتيجة التبديل (fail-open).
       try {
         const firstUrl = firstResultUrl;
-        if (firstUrl) {
+        // الطريقة الكلاسيكية تقفز المرحلة الثانية أصلًا — سلوك النسخة القديمة.
+        if (firstUrl && !classic) {
           const hwFlow = await postWithHeadwearConfirm("/api/images/headwear-remove", {
             sourcePath: firstUrl,
             async: true,
@@ -1960,12 +1983,33 @@ function GarmentSwapFromRef({
             <Link2 className="h-4 w-4 text-emerald-500" />
             {isAr ? "تبديل الملابس من صورة المرجع (مربعات مرقمة)" : "Garment swap from reference (numbered boxes)"}
           </CardTitle>
-          {(source || reference) && (
-            <Button size="sm" variant="ghost" className="h-7 px-2 text-[10px]" onClick={redetect} disabled={detecting.source || detecting.ref}>
-              <RefreshCw className={cn("h-3 w-3 me-1", (detecting.source || detecting.ref) && "animate-spin")} />
-              {isAr ? "إعادة الرصد" : "Re-detect"}
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {/* مبدّل طريقة التبديل (طلب المالك 2026-12-04): الافتراضي القديمة المجرّبة */}
+            <div className="flex items-center rounded-md border border-emerald-500/30 overflow-hidden text-[10px]" role="group" aria-label="swap method">
+              <button
+                type="button"
+                onClick={() => setSwapMethodSaved("classic")}
+                title={isAr ? "النظام القديم المجرّب (نسخة 2026-11-03) + عزل الأشخاص وحماية الحجاب/الرأس وفحص نهائي تلقائي مع إعادة إصلاح" : "The proven classic pipeline (2026-11-03 snapshot)"}
+                className={cn("px-2 h-7 transition-colors", swapMethod === "classic" ? "bg-emerald-500/15 text-emerald-600 font-medium" : "text-muted-foreground hover:bg-muted/50")}
+              >
+                {isAr ? "القديمة المجرّبة" : "Classic"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSwapMethodSaved("advanced")}
+                title={isAr ? "الطريقة المطوّرة: تبديل + فحص شامل + جولتا إصلاح + سؤال نزع الغطاء بعد النتيجة" : "Advanced: full verification + headwear question after result"}
+                className={cn("px-2 h-7 border-s border-border/60 transition-colors", swapMethod === "advanced" ? "bg-emerald-500/15 text-emerald-600 font-medium" : "text-muted-foreground hover:bg-muted/50")}
+              >
+                {isAr ? "المطوّرة" : "Advanced"}
+              </button>
+            </div>
+            {(source || reference) && (
+              <Button size="sm" variant="ghost" className="h-7 px-2 text-[10px]" onClick={redetect} disabled={detecting.source || detecting.ref}>
+                <RefreshCw className={cn("h-3 w-3 me-1", (detecting.source || detecting.ref) && "animate-spin")} />
+                {isAr ? "إعادة الرصد" : "Re-detect"}
+              </Button>
+            )}
+          </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-3">

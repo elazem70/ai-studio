@@ -19,7 +19,9 @@ import path from "node:path";
 // الجذر القانوني للبيانات (dataRootSync في resolve-file-path.ts) — لا يعتمد
 // على cwd الخادم الذي قد يكون داخل .next/standalone بعد إعادة البناء.
 const ROOT = "/home/z/my-project";
-const API = "http://localhost:3000/api/images/garment-swap";
+// المسار قابل للاختيار (طلب المالك 2026-12-04): الافتراضي المطوّر،
+// وSWAP_API=http://localhost:3000/api/images/garment-swap-classic يجرّب النسخة القديمة المجرّبة.
+const API = process.env.SWAP_API || "http://localhost:3000/api/images/garment-swap";
 const REVIEW_DIR = "/home/z/my-project/data/review-rounds";
 const ROUND = process.argv[2] || "1";
 
@@ -159,6 +161,9 @@ async function postJob(caseDef) {
       async: true,
       sourcePath: `data/uploads/${caseDef.id}-source.jpg`,
       garmentPaths: [`data/uploads/${caseDef.id}-ref.jpg`],
+      // الاسمان معًا: المسار المطوّر يقرأ tasks والمسار الكلاسيكي (النسخة القديمة)
+      // يقرأ mappings — نفس الحقول فلا تعارض.
+      mappings: caseDef.tasks,
       tasks: caseDef.tasks,
       numResults: 1,
     }),
