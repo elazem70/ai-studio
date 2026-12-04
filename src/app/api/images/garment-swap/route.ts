@@ -3,6 +3,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import sharp from "sharp";
 import { resolveFilePath, dataRootSync } from "@/lib/security/resolve-file-path";
+import { loadGarmentDiskCache, saveGarmentDiskCache } from "@/lib/swap-prewarm-cache";
 const DATA_ROOT = dataRootSync();
 import { readForDetect } from "@/lib/detect-image";
 import { tryAcquireProcessingLock, releaseProcessingLock, getProcessingStatus } from "@/lib/processing-lock";
@@ -654,12 +655,21 @@ type SwapVerification = {
   targetNotSwapped: boolean;
   /** ظل/شريط داكن أعلى القطعة الجديدة عند الياقة. */
   collarShadow: boolean;
+  /** تشوّه تشريحي في جسم الهدف (أطراف مدمجة/ممدودة/مكرّرة) — بوّابة سلامة
+   *  الأطراف المنقولة من آخر نسخة v13.1.0 (بلاغ المالك 30/11): قصّ الأجسام
+   *  وتغيير الكادر في نماذج التحرير يضيّع الأطراف أو يذيبها. */
+  anatomyChanged: boolean;
+  /** ثبات الإطار (منقول من v13.1.0 «فحص ثبات الإطار»): النتيجة يجب أن
+   *  تحافظ على الكادر نفسه — لا تكبير ولا قصّ أضيق ولا إعادة تأطير حتى
+   *  لو كانت الوجوه مطابقة؛ أي تغيّر في مجال الرؤية = رفض. */
+  framingChanged: boolean;
 };
 
 const VERIFY_OK: SwapVerification = {
   score: 50, reason: "Could not parse verification response",
   oldOutfitVisible: false, wrongPerson: false, identityPreserved: true,
   otherPersonsChanged: false, targetNotSwapped: false, collarShadow: false,
+  anatomyChanged: false, framingChanged: false,
 };
 
 /** هدف تحقق واحد: شخص موضعي + وصف قطعته الجديدة + قصاصة بصرية اختيارية. */
@@ -717,6 +727,8 @@ Evaluate:
 5. GHOST/FADE CHECK: Does any new garment look SEMI-TRANSPARENT, faded, or like a translucent overlay ghosted ON TOP of the original outfit? Mark oldOutfitVisible=true if yes.
 6. COLLAR SHADOW CHECK: Is there a DARK/BLACK band, shadow, or dark gradient at the TOP of any new garment (neckline/collar area, between the chin and the collar) — a leftover of the original dark garment? Mark collarShadow=true if yes.
 7. HEADWEAR UNTOUCHED CHECK (phase separation — clothes ONLY): any head covering (hijab/scarf/cap) present in Image 1 must appear in Image 2 on the SAME person with the SAME color, shape and coverage — this edit must NOT remove, recolor or reshape anyone's headwear. A changed/removed/recolored head cover means the edit touched the head area: mark identityPreserved=false and name the person in reason.
+8. ANATOMY CHECK (limb-safety gate): the person's body anatomy must NOT be deformed in Image 2 compared to Image 1 — melted or fused limbs, stretched or unnaturally bent arms, twisted or duplicated arms/hands, extra or missing limbs, deformed hands, wrong number of fingers, broken shoulders or neck. Judge EVERY limb and hand carefully; mark anatomyChanged=true only when a limb or hand is actually deformed.
+9. FRAMING CHECK (frame stability): Image 2 must keep the SAME framing as Image 1 — no zoom-in, no zoom-out, no tighter crop, no re-framing. Same scene and camera position: if people appear larger/closer, or body parts or background edges visible in Image 1 are cut off in Image 2, mark framingChanged=true — even if the faces look identical.
 
 Output JSON only:
 {
@@ -726,6 +738,8 @@ Output JSON only:
   "oldOutfitVisible": true/false,
   "collarShadow": true/false,
   "identityPreserved": true/false,
+  "anatomyChanged": true/false,
+  "framingChanged": true/false,
   "score": 0-100,
   "reason": "one sentence explanation — name the failing person/check"
 }`,
@@ -755,6 +769,8 @@ Output JSON only:
           otherPersonsChanged: !!parsed.otherPersonsChanged,
           targetNotSwapped: !!parsed.targetNotSwapped,
           collarShadow: !!parsed.collarShadow,
+          anatomyChanged: !!parsed.anatomyChanged,
+          framingChanged: !!parsed.framingChanged,
         };
       } catch { /* fall through */ }
     }
@@ -1137,6 +1153,17 @@ async function prepareSwapContext(
     const job = (async () => {
       const rp = refPersonsList[refImage]?.[refIndex];
       if (!rp) return { garmentUrl: null, description: "" };
+      // ── كاش قرصي للتجهيز المسبق (منقول من آخر نسخة v13.1.0) ──
+      // نفس المرجع + نفس صندوق الشخص = نفس (الاستخراج + الوصف) — المهام
+      // التالية على نفس الصور تبدأ من خطوة التبديل مباشرة بلا نداءي
+      // المزوّد (توفير حتى 6 نداءات/مهمة — علاج تقييد 429 المزمن).
+      const refAbs = refAbsList[refImage];
+      const diskHit = await loadGarmentDiskCache(refAbs, rp.bbox[1]);
+      if (diskHit) {
+        garmentCache.set(cacheKey, diskHit);
+        console.log(`[garment-swap] prewarm-cache HIT (ref ${refImage} person ${refIndex}) — extraction + description provider calls skipped`);
+        return diskHit;
+      }
       const { w: refW, h: refH } = refSizes[refImage];
       const rl = Math.max(0, Math.floor(rp.bbox[0] * refW));
       const rt = Math.max(0, Math.floor(rp.bbox[1] * refH));
@@ -1176,6 +1203,8 @@ async function prepareSwapContext(
       }
       const entry = { garmentUrl, description: sanitizeDescription(rawDesc) };
       garmentCache.set(cacheKey, entry);
+      // خزّن على القرص للمهام التالية (الكاش تحسين لا شرط — لا يوقف المهمة)
+      void saveGarmentDiskCache(refAbs, rp.bbox[1], entry).catch(() => {});
       return entry;
     })();
     garmentInflight.set(cacheKey, job);
@@ -1609,6 +1638,8 @@ async function runSwapPipeline(
         verification.otherPersonsChanged ||
         verification.targetNotSwapped ||
         verification.collarShadow ||
+        verification.anatomyChanged ||
+        verification.framingChanged ||
         !verification.identityPreserved;
       if (failed && attempts < 3) {
         lastRejected = true;
@@ -1618,6 +1649,8 @@ async function runSwapPipeline(
             `${verification.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
             `${verification.targetNotSwapped ? " [target-not-swapped]" : ""}` +
             `${verification.collarShadow ? " [collar-shadow]" : ""}` +
+            `${verification.anatomyChanged ? " [anatomy]" : ""}` +
+            `${verification.framingChanged ? " [framing]" : ""}` +
             `${!verification.identityPreserved ? " [identity-drift]" : ""} — retrying with stronger prompt + TARGET LOCK`
         );
         continue; // retry with stronger prompt
@@ -1723,7 +1756,9 @@ async function runSwapPipeline(
       console.warn(
         `[garment-swap] final check round ${round}: ${finalCheck.reason}` +
           `${finalCheck.targetNotSwapped ? " [target-not-swapped]" : ""}` +
-          `${finalCheck.otherPersonsChanged ? " [other-persons-changed]" : ""} — repair pass(es)`
+          `${finalCheck.otherPersonsChanged ? " [other-persons-changed]" : ""}` +
+          `${finalCheck.anatomyChanged ? " [anatomy]" : ""}` +
+          `${finalCheck.framingChanged ? " [framing]" : ""} — repair pass(es)`
       );
       if (!finalCheck.targetNotSwapped) break; // لا إصلاح بلا أشخاص مفقودين
 
